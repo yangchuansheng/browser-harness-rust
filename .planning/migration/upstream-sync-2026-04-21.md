@@ -4,9 +4,9 @@
 
 - Upstream repository: `https://github.com/browser-use/browser-harness`
 - Baseline commit before requested date: `2d23211d346c7a12bdb2ce03e49b2d955f4769b2`
-- Upstream target commit: `76f1459c4d259d3d7a29bc23eee307a2c4895391`
-- Commit range: `54f4921b39aa839af55f49bbbd2a823526a80613..76f1459c4d259d3d7a29bc23eee307a2c4895391`
-- Count: 3 commits (2 non-merge, 1 merge)
+- Upstream target commit: `83bd7548823fd9fee65463014a79c35ff338ec3d`
+- Commit range: `76f1459c4d259d3d7a29bc23eee307a2c4895391..83bd7548823fd9fee65463014a79c35ff338ec3d`
+- Count: 4 commits (2 non-merge, 2 merge)
 - User intent: replicate all upstream updates since Apr 21, 2026 into this Rust fork while preserving the Rust architecture.
 
 ## Migrated Runtime Behavior
@@ -23,7 +23,8 @@
 - Updated controlled-tab marker to 🐴 and fixed marker removal.
 - Preserved target attachment status for `current_tab` and `set_session` flows.
 - Added remote-specific CDP handshake messaging for cloud websocket failures.
-- Latest sync (`54f4921..76f1459`, 2026-11-28): audited upstream telemetry privacy and feedback opt-out changes (`cdp_kind` instead of raw CDP hostname; feedback gated on telemetry opt-out) as not applicable to the Rust runtime (no Rust telemetry client, `feedback` command, or MCP `browser_feedback` tool); updated `SKILL.md` feedback privacy prose and recorded the forward-looking `cdp_kind` rule.
+- Prior sync (`54f4921..76f1459`, 2026-11-28): audited upstream telemetry privacy and feedback opt-out changes (`cdp_kind` instead of raw CDP hostname; feedback gated on telemetry opt-out) as not applicable to the Rust runtime (no Rust telemetry client, `feedback` command, or MCP `browser_feedback` tool); updated `SKILL.md` feedback privacy prose and recorded the forward-looking `cdp_kind` rule.
+- Latest sync (`76f1459..83bd754`, 2026-12-01): migrated upstream Dependabot weekly grouping and major-version ignore intent into a Cargo workspace plus GitHub Actions configuration; Python dependency bumps remain outside the Rust package surface.
 
 ## Migrated Helper/API Surface
 
@@ -1743,4 +1744,50 @@
   - `browser-harness doctor`: exit 0 (`{"daemon":{"alive":false,"browserKind":"local","name":"default"},"healthy":false,"schemaVersion":1}`).
 - `git diff --check -- . ':(exclude)AGENTS.md'`: passed (exit 0); plain `git diff --check` reports only the pre-existing `AGENTS.md` blank-line-at-EOF complaint.
 - Sensitive scan: `./scripts/scan_sensitive.sh` exited `127` with `mapfile: command not found` under macOS `/bin/bash` 3.2. Substituted `python3 ~/.hermes/skills/autonomous-ai-agents/autonomous-coding-agents/scripts/scan_sensitive_fallback.py`: `No obvious secrets or local path leaks found in 429 tracked/unignored files.` (exit 0).
+- `AGENTS.md`: left unmodified, unstaged, and untouched by this run.
+
+## Daily Sync — 2026-12-01
+
+- Run date: `2026-12-01`.
+- Previous target: `76f1459c4d259d3d7a29bc23eee307a2c4895391`; new target: `83bd7548823fd9fee65463014a79c35ff338ec3d`.
+- Analysed range: `76f1459c4d259d3d7a29bc23eee307a2c4895391..83bd7548823fd9fee65463014a79c35ff338ec3d` (`4` total: `2` non-merge, `2` merge).
+- Upstream net diff: `2` files changed, `+32` insertions / `-2` deletions. `.github/dependabot.yml` adds grouped weekly Dependabot updates for the Python and GitHub Actions ecosystems plus major-version ignores; `pyproject.toml` bumps `mcp` to `2.2.0` and `setuptools` to `84.1.0`.
+
+### Commits Analyzed
+
+| Commit | Summary | Area | Action |
+| --- | --- | --- | --- |
+| `81873a7` | `build(deps): bump mcp to 2.2.0 and setuptools to 84.1.0, group Dependabot updates` | Dependabot, Python packaging | Adapted the Dependabot weekly grouping intent to Rust; Python dependency bumps recorded as N/A |
+| `6b50a44` | `Merge pull request #1086 from browser-use/deps/grouped-security-updates` | merge | Carries `81873a7` |
+| `dfd64e5` | `ci: ignore major version updates in Dependabot` | Dependabot | Adapted the major-version ignore policy to Cargo and GitHub Actions |
+| `83bd754` | `Merge pull request #1090 from browser-use/deps/dependabot-ignore-major` | merge | Final upstream `main` head; carries `dfd64e5` |
+
+### Applicability and Mapping Decisions
+
+| Upstream path | Destination | Decision |
+| --- | --- | --- |
+| `.github/dependabot.yml` | `.github/dependabot.yml` | Adapted: `pip` became `cargo` with `directory: /rust`; retained weekly updates, major-version ignores, version-update grouping, and security-update grouping. The GitHub Actions entry remains rooted at `/` and follows the same weekly, major-ignore, grouped policy. |
+| `pyproject.toml` | — | N/A: the destination has no Python package. The `mcp` and `setuptools` bumps cannot be applied to the Rust workspace and the file was not copied. |
+| Upstream CI workflow changes | — | N/A: this range introduces no workflow-file change. The existing Rust CI remains authoritative; Dependabot supplies dependency pull requests against the configured ecosystems. |
+| Domain skills and legacy mirror paths | — | N/A: this range changes zero domain-skill files, so no `domains/<site>/skill.md` or legacy mirror updates are required. |
+| Rust crate and binary runtime (`rust/crates/*`, `rust/bins/*`) | — | Unchanged; this range contains dependency automation and Python packaging metadata only. |
+
+No pre-existing Dependabot configuration or contradictory CI documentation was present. The adaptation is limited to Cargo under `/rust` and the active GitHub Actions workflow surface under `/`.
+
+### Verification Evidence
+
+- Pre-run: `git status --porcelain` showed only ` M AGENTS.md`, the pre-existing out-of-scope edit.
+- Remote checks: `git remote -v` reported `upstream` as `https://github.com/browser-use/browser-harness.git` and `origin` as `https://github.com/yangchuansheng/browser-harness-rust`; separate `git fetch origin main --prune` and `git fetch upstream main --prune` commands completed successfully.
+- Upstream analysis: `git rev-list --count 76f1459..83bd754` returned `4`; `git diff --stat 76f1459..83bd754` reported `2 files changed, 32 insertions(+), 2 deletions(-)`.
+- Per-commit analysis: `git show --stat 81873a7` reported `.github/dependabot.yml` and `pyproject.toml` with `26 insertions` / `2 deletions`; `git show --stat dfd64e5` reported `.github/dependabot.yml` with `6 insertions`.
+- Dependabot syntax check: Ruby `YAML.load_file` parsed `version: 2` and reported `[["cargo", "/rust", "weekly", ["cargo-minor-patch", "cargo-security"]], ["github-actions", "/", "weekly", ["actions", "actions-security"]]]`.
+- `cargo fmt --all --manifest-path rust/Cargo.toml -- --check`: passed (exit `0`).
+- `cargo check --manifest-path rust/Cargo.toml --workspace`: passed (exit `0`) with `cargo check (21 crates compiled)` and `Finished dev profile` in `9.65s`.
+- `env -u CFLAGS -u CC cargo test --manifest-path rust/Cargo.toml --workspace`: passed (exit `0`) with `217 passed`, `0 failed`, and `0 ignored` across the workspace test/doctest suites.
+- `env -u CFLAGS -u CC cargo build --workspace --manifest-path rust/Cargo.toml`: passed (exit `0`) in `1.14s`.
+- `env -u CFLAGS -u CC cargo run --quiet --manifest-path rust/Cargo.toml --bin bhrun -- summary`: passed (exit `0`) with `execution_model=PersistentRunner`, `operations=42`, and `wasm_guests=preview`.
+- `env -u CFLAGS -u CC cargo run --quiet --manifest-path rust/Cargo.toml --bin browser-harness -- --help`: passed (exit `0`); both streams were written to `/tmp/bh-help-2026-12-01.txt` (`9` lines) and the admin/runner command surfaces were printed.
+- `env -u CFLAGS -u CC cargo run --quiet --manifest-path rust/Cargo.toml --bin browser-harness -- doctor`: passed (exit `0`) with `{"daemon":{"alive":false,"browserKind":"local","name":"default"},"healthy":false,"schemaVersion":1}`.
+- `git diff --check`: exit `2` with only `AGENTS.md:344: new blank line at EOF.`; `git diff --check -- . ':(exclude)AGENTS.md'`: passed (exit `0`). `git diff --cached --check` is the staged gate and passed (exit `0`).
+- Sensitive scan: `./scripts/scan_sensitive.sh` exited `127` with `./scripts/scan_sensitive.sh: line 12: mapfile: command not found` under macOS Bash 3.2. Substituted `python3 /home/<user>/.hermes/skills/autonomous-ai-agents/autonomous-coding-agents/scripts/scan_sensitive_fallback.py`: `No obvious secrets or local path leaks found in 430 tracked/unignored files.` (exit `0`).
 - `AGENTS.md`: left unmodified, unstaged, and untouched by this run.
