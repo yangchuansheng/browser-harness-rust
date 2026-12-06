@@ -4,9 +4,9 @@
 
 - Upstream repository: `https://github.com/browser-use/browser-harness`
 - Baseline commit before requested date: `2d23211d346c7a12bdb2ce03e49b2d955f4769b2`
-- Upstream target commit: `83bd7548823fd9fee65463014a79c35ff338ec3d`
-- Commit range: `76f1459c4d259d3d7a29bc23eee307a2c4895391..83bd7548823fd9fee65463014a79c35ff338ec3d`
-- Count: 4 commits (2 non-merge, 2 merge)
+- Upstream target commit: `e9741b29f5fcabf24a7118f787ea5f7079a41834`
+- Commit range: `83bd7548823fd9fee65463014a79c35ff338ec3d..e9741b29f5fcabf24a7118f787ea5f7079a41834`
+- Count: 11 commits (10 non-merge, 1 merge)
 - User intent: replicate all upstream updates since Apr 21, 2026 into this Rust fork while preserving the Rust architecture.
 
 ## Migrated Runtime Behavior
@@ -1790,4 +1790,52 @@ No pre-existing Dependabot configuration or contradictory CI documentation was p
 - `env -u CFLAGS -u CC cargo run --quiet --manifest-path rust/Cargo.toml --bin browser-harness -- doctor`: passed (exit `0`) with `{"daemon":{"alive":false,"browserKind":"local","name":"default"},"healthy":false,"schemaVersion":1}`.
 - `git diff --check`: exit `2` with only `AGENTS.md:344: new blank line at EOF.`; `git diff --check -- . ':(exclude)AGENTS.md'`: passed (exit `0`). `git diff --cached --check` is the staged gate and passed (exit `0`).
 - Sensitive scan: `./scripts/scan_sensitive.sh` exited `127` with `./scripts/scan_sensitive.sh: line 12: mapfile: command not found` under macOS Bash 3.2. Substituted `python3 /home/<user>/.hermes/skills/autonomous-ai-agents/autonomous-coding-agents/scripts/scan_sensitive_fallback.py`: `No obvious secrets or local path leaks found in 430 tracked/unignored files.` (exit `0`).
+- `AGENTS.md`: left unmodified, unstaged, and untouched by this run.
+
+## Daily Sync — 2026-12-07
+
+- Run date: `2026-12-07`.
+- Previous target: `83bd7548823fd9fee65463014a79c35ff338ec3d`; new target: `e9741b29f5fcabf24a7118f787ea5f7079a41834`.
+- Analysed range: `83bd7548823fd9fee65463014a79c35ff338ec3d..e9741b29f5fcabf24a7118f787ea5f7079a41834` (`11` total: `10` non-merge, `1` merge).
+- Upstream net diff: `4` files changed, `+87` insertions / `-4` deletions (`CHANGELOG.md` `+1/-0`, `src/browser_harness/report.py` `+1/-1`, `src/browser_harness/telemetry.py` `+37/-3`, `tests/unit/test_report.py` `+48/-0`). All four are Python telemetry payload secret/JWT scrubbing. Zero `agent-workspace/domain-skills/**`, zero `domains/**`, and zero `rust/**` paths changed in this range.
+
+### Commits Analyzed
+
+| Commit | Summary | Area | Action |
+| --- | --- | --- | --- |
+| `e70773c` | `telemetry: scrub Browser Use keys, CDP tokens, webhook secrets and JWTs from every event` | telemetry, report, tests, changelog | Inapplicable — Python telemetry secret/JWT scrub |
+| `38f9286` | `Match a key that lost its last characters and an encoded webhook secret` | telemetry | Inapplicable — Python telemetry secret/JWT scrub |
+| `7146894` | `Scrub object keys and text before each cut, and bound the JWT form` | telemetry, report, tests | Inapplicable — Python telemetry secret/JWT scrub |
+| `a9e75c1` | `Limit the first JWT part instead of a left boundary, and fix the changelog` | telemetry, tests, changelog | Inapplicable — Python telemetry secret/JWT scrub |
+| `1df800e` | `Limit the first JWT part to 256 characters` | telemetry | Inapplicable — Python telemetry secret/JWT scrub |
+| `628cfd9` | `Match a JWT in linear time without a header limit` | telemetry, tests | Inapplicable — Python telemetry secret/JWT scrub |
+| `2479f2a` | `Find a JWT that follows a dotted prefix` | telemetry, tests | Inapplicable — Python telemetry secret/JWT scrub |
+| `0be9051` | `Replace keys before the JWT scan, and scrub once in report.scrub` | telemetry, report, tests | Inapplicable — Python telemetry secret/JWT scrub |
+| `d17c948` | `Merge key and JWT ranges in one scan` | telemetry, tests | Inapplicable — Python telemetry secret/JWT scrub |
+| `cf5c4d3` | `Test a key form inside a JWT header and the scrub before the cut` | tests | Inapplicable — Python telemetry secret/JWT scrub |
+| `e9741b2` | `Merge pull request #1099 from browser-use/posthog-secret-scrub` | merge | Carries the posthog-secret-scrub PR; final upstream `main` head |
+
+### Applicability and Mapping Decisions
+
+| Upstream path | Destination | Decision |
+| --- | --- | --- |
+| `src/browser_harness/telemetry.py` | — | Inapplicable: the Rust runtime has zero telemetry client, so `SECRET_KEYS`, the `JWTS` regexes, and `scrub_secrets()` applied to event properties, `set_sink()` sends, and the detached PostHog payload have no Rust destination. Verified `grep -ril telemetry rust/ --include='*.rs'` returns nothing and `grep -rinE "posthog\|scrub_secret\|SECRET_KEYS" rust/` returns nothing; `SKILL.md` states the Rust runtime never sends telemetry automatically. No Python file was copied and no Rust telemetry module was created. |
+| `src/browser_harness/report.py` | — | Inapplicable: `scrub()` calling `telemetry.scrub_secrets()` before its length cut belongs to the Python report/telemetry pipeline; the Rust runtime exposes no `report_issue()`/`report_run()` equivalent. |
+| `tests/unit/test_report.py` | — | Inapplicable: Python unit coverage for the secret/JWT scrub ordering; the Rust workspace has no telemetry surface to test. |
+| `CHANGELOG.md` | — | Inapplicable: the added `0.1.15` Telemetry bullet describes Python event scrubbing (`cli_event`, `set_sink()`, `library_feedback`, `library_judgement`); the root `CHANGELOG.md` stays accurate for the Rust-only distribution. |
+| Rust crate and binary runtime (`rust/crates/*`, `rust/bins/*`) | — | Inapplicable: unchanged. `redact_cdp_endpoint()` in `rust/crates/bh-daemon/src/lib.rs` is CDP-endpoint redaction for the `connecting to ...` log line only, already implemented, and independent of upstream's telemetry payload scrubbing; it needs no change. `scripts/scan_sensitive.sh` stays as-is: it is a static file scan over the repository, structurally distinct from upstream's runtime payload scrub. No domain skills, no legacy mirror paths, and no Rust files changed. |
+
+### Verification Evidence
+
+- Pre-run: `git status --short` showed only ` M AGENTS.md`, the pre-existing out-of-scope edit; the staged set was empty. `HEAD` == `origin/main` == `b3454186a6115b2b50882c7952a7a90f9f74b341`; `upstream/main` == `e9741b29f5fcabf24a7118f787ea5f7079a41834`.
+- Upstream analysis: `git rev-list --count 83bd754..e9741b2` returned `11`; `--no-merges` returned `10`; `git rev-list --merges` returned the single merge `e9741b2`.
+- Upstream net diff: `git diff --numstat 83bd754..e9741b2` reported `CHANGELOG.md` `1/0`, `src/browser_harness/report.py` `1/1`, `src/browser_harness/telemetry.py` `37/3`, `tests/unit/test_report.py` `48/0` (`4 files changed, 87 insertions(+), 4 deletions(-)`); `git diff --name-only -- agent-workspace/ domains/` returned `0` paths.
+- Rust audit check: `grep -ril telemetry rust/ --include='*.rs'` returned no matches; `grep -rinE "posthog\|scrub_secret\|SECRET_KEYS" rust/` returned no matches; `redact_cdp_endpoint` resolved to `rust/crates/bh-daemon/src/lib.rs:2914` with its `connecting to ...` log use at `rust/crates/bh-daemon/src/lib.rs:2499`.
+- `cargo fmt --manifest-path rust/Cargo.toml --all -- --check`: passed (exit `0`).
+- `cargo check --manifest-path rust/Cargo.toml --workspace`: passed (exit `0`), `cargo check (21 crates compiled)`, `Finished dev profile [unoptimized + debuginfo] target(s)`.
+- `env -u CFLAGS -u CC cargo test --manifest-path rust/Cargo.toml --workspace`: passed (exit `0`), `217 passed`, `0 failed`, `0 ignored` across `20` test/doc-test suites.
+- `env -u CFLAGS -u CC cargo run --quiet --manifest-path rust/Cargo.toml --bin bhrun -- summary`: passed (exit `0`) with `execution_model=PersistentRunner`, `operations=42`, and `wasm_guests=preview`.
+- `env -u CFLAGS -u CC cargo run --quiet --manifest-path rust/Cargo.toml --bin browser-harness -- --help`: passed (exit `0`); stdout was empty and the facade wrote `9` usage lines to stderr (`usage: browser-harness <admin-command|runner-command>` plus the admin/runner command surfaces), captured in `/tmp/bh-help-2026-12-07.err`.
+- `git diff --check`: exit `2` with only the pre-existing `AGENTS.md:344: new blank line at EOF.`; the real gate `git diff --check -- . ':(exclude)AGENTS.md'` passed (exit `0`); `git diff --cached --check` passed (exit `0`) with an empty staged set.
+- Sensitive scan: substituted `python3 ~/.hermes/skills/autonomous-ai-agents/autonomous-coding-agents/scripts/scan_sensitive_fallback.py` for `./scripts/scan_sensitive.sh`: `No obvious secrets or local path leaks found in 430 tracked/unignored files.` (exit `0`).
 - `AGENTS.md`: left unmodified, unstaged, and untouched by this run.
