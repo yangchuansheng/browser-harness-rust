@@ -30,6 +30,9 @@ jobs:
       - name: Scan Sensitive Content
         run: ./scripts/scan_sensitive.sh
 
+      - name: Check CDP URL Guard
+        run: ./scripts/check_cdp_urls.sh
+
       - name: Set Up Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -39,6 +42,9 @@ jobs:
           workspaces: rust -> rust/target
 
       - name: Test Rust Workspace
+        # The runner's `chromium` is a snap shim that cannot use a /tmp profile; live Chrome probes need google-chrome.
+        env:
+          BH_TEST_CHROME: google-chrome
         run: cargo test --workspace --manifest-path rust/Cargo.toml
 
       - name: Install Rust CLI Binaries

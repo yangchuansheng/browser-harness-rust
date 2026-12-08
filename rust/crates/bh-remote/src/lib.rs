@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use bh_discovery::{cdp_path, safe_connection_label};
 use serde_json::json;
 use serde_json::Value;
 
@@ -111,14 +112,30 @@ impl BrowserUseClient {
     }
 
     pub async fn cdp_ws_from_url(&self, cdp_url: &str) -> Result<String, String> {
-        let value = self
-            .request_json(
-                reqwest::Method::GET,
-                &format!("{cdp_url}/json/version"),
-                None,
-                true,
-            )
-            .await?;
+        let version_url = cdp_version_url(cdp_url);
+        let label = safe_connection_label(cdp_url);
+        let client = reqwest::Client::new();
+        let response = client
+            .get(&version_url)
+            .header("X-Browser-Use-API-Key", &self.api_key)
+            .send()
+            .await
+            .map_err(|err| {
+                format!(
+                    "Browser Use /json/version failed for {label}: {}",
+                    safe_reqwest_error_detail(&err)
+                )
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!(
+                "Browser Use /json/version failed for {label}: HTTP {}",
+                status.as_u16()
+            ));
+        }
+        let value = response.json::<Value>().await.map_err(|_| {
+            format!("Browser Use /json/version failed for {label}: JSONDecodeError")
+        })?;
         value
             .get("webSocketDebuggerUrl")
             .and_then(Value::as_str)
@@ -394,6 +411,32 @@ fn normalize_api_key(raw: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+pub fn cdp_version_url(cdp_url: &str) -> String {
+    cdp_path(cdp_url, "/json/version", None)
+}
+
+fn safe_reqwest_error_detail(err: &reqwest::Error) -> String {
+    if let Some(status) = err.status() {
+        format!("HTTP {}", status.as_u16())
+    } else if err.is_timeout() {
+        "TimeoutError".to_string()
+    } else if err.is_connect() {
+        "ConnectError".to_string()
+    } else if err.is_builder() {
+        "ValueError".to_string()
+    } else if err.is_decode() {
+        "DecodeError".to_string()
+    } else if err.is_redirect() {
+        "RedirectError".to_string()
+    } else if err.is_body() {
+        "BodyError".to_string()
+    } else if err.is_request() {
+        "RequestError".to_string()
+    } else {
+        "TransportError".to_string()
+    }
+}
+
 #[cfg(unix)]
 fn chmod_private_dir(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -448,7 +491,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        load_auth_file, normalize_api_key, resolve_profile_name_in_profiles, BrowserUseClient,
+        cdp_version_url, load_auth_file, normalize_api_key, resolve_profile_name_in_profiles,
+        BrowserUseClient,
     };
 
     #[test]
@@ -539,6 +583,22 @@ mod tests {
         assert_eq!(
             result.unwrap_err(),
             format!("auth file is not valid JSON: {}", path.display())
+        );
+    }
+
+    #[test]
+    fn cdp_version_url_preserves_token_query_and_strips_fragment() {
+        assert_eq!(
+            cdp_version_url("https://b.session.example.test?token=SECRET"),
+            "https://b.session.example.test/json/version?token=SECRET"
+        );
+        assert_eq!(
+            cdp_version_url("https://b.session.example.test/?token=SECRET#frag"),
+            "https://b.session.example.test/json/version?token=SECRET"
+        );
+        assert_eq!(
+            cdp_version_url("http://127.0.0.1:9333/proxy/?token=SECRET"),
+            "http://127.0.0.1:9333/proxy/json/version?token=SECRET"
         );
     }
 }

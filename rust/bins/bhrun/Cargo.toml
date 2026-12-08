@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bh-discovery = { path = "../../crates/bh-discovery" }
 bh-protocol = { path = "../../crates/bh-protocol" }
 bh-wasm-host = { path = "../../crates/bh-wasm-host" }
 reqwest.workspace = true

@@ -2,6 +2,7 @@ use bh_daemon::{
     already_running, cleanup_runtime_files, initialize_runtime_files, log_line, serve, stop_remote,
     DaemonConfig,
 };
+use bh_discovery::resolve_cdp_deny_mode;
 
 #[tokio::main]
 async fn main() {
@@ -14,6 +15,14 @@ async fn main() {
         .ok()
         .filter(|value| !value.is_empty());
     let paths = config.paths();
+    let deny_env = std::env::var("BH_CDP_DENY").ok();
+    config.cdp_deny = match resolve_cdp_deny_mode(&paths, deny_env.as_deref()) {
+        Ok(mode) => mode,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    };
 
     if already_running(&config) {
         eprintln!("daemon already running on {}", paths.sock.display());

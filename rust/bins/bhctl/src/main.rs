@@ -12,12 +12,13 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use bh_daemon::{
-    already_running, log_tail, pending_generation, publish_pending_generation, spawn_lock,
-    stop_best_effort, DaemonConfig, PendingGeneration,
+    already_running, log_tail, pending_generation, ping_daemon, publish_pending_generation,
+    spawn_lock, stop_best_effort, DaemonConfig, PendingGeneration,
 };
 use bh_discovery::{
     default_browser_profiles, inspect_marker, remote_debugging_toggle_profiles,
-    remote_debugging_user_enabled, resolve_cdp_endpoint, supported_browser_running,
+    remote_debugging_user_enabled, required_cdp_deny_mode, resolve_cdp_endpoint,
+    safe_connection_label, supported_browser_running, CdpDenyMode, RuntimePaths,
 };
 use bh_remote::{
     auth_status, browser_use_api_key, clear_browser_use_auth, store_browser_use_api_key,
@@ -471,9 +472,12 @@ fn ensure_daemon_output() -> Result<Value, String> {
 
 fn ensure_daemon_once(options: &EnsureDaemonOptions) -> Result<Value, String> {
     let config = daemon_config(options.name.as_deref());
+    let deny_env = option_env(options, "BH_CDP_DENY");
+    let _ = required_cdp_deny_mode(&config.paths(), deny_env.as_deref())?;
     let requested_endpoint = requested_cdp_endpoint(options)?;
     if already_running(&config) {
         ensure_cdp_endpoint_matches(&config, requested_endpoint.as_deref())?;
+        check_deny_mode(&config, deny_env.as_deref())?;
         return Ok(json!({
             "ok": true,
             "alreadyRunning": true,
@@ -486,6 +490,7 @@ fn ensure_daemon_once(options: &EnsureDaemonOptions) -> Result<Value, String> {
         let _lock = spawn_lock(&config)?;
         if already_running(&config) {
             ensure_cdp_endpoint_matches(&config, requested_endpoint.as_deref())?;
+            check_deny_mode(&config, deny_env.as_deref())?;
             return Ok(json!({"ok": true, "alreadyRunning": true, "name": config.name}));
         }
         if let Some(generation) = pending_generation(&config)? {
@@ -508,14 +513,16 @@ fn ensure_daemon_once(options: &EnsureDaemonOptions) -> Result<Value, String> {
             (Some(child), generation)
         }
     };
-    wait_for_daemon(
+    let result = wait_for_daemon(
         &config,
         is_local,
         options.wait_seconds,
         &mut child,
         &pending,
         requested_endpoint.as_deref(),
-    )
+    )?;
+    check_deny_mode(&config, deny_env.as_deref())?;
+    Ok(result)
 }
 
 fn wait_for_daemon(
@@ -651,18 +658,45 @@ fn equivalent_cdp_endpoints(left: &str, right: &str) -> bool {
     left.trim().trim_end_matches('/') == right.trim().trim_end_matches('/')
 }
 
+fn daemon_deny_mode(config: &DaemonConfig) -> Option<CdpDenyMode> {
+    let payload = ping_daemon(config).ok()?;
+    match payload.get("cdp_deny").and_then(Value::as_str) {
+        Some("tokens") => Some(CdpDenyMode::Tokens),
+        _ => None,
+    }
+}
+
+fn check_deny_mode(config: &DaemonConfig, env_value: Option<&str>) -> Result<(), String> {
+    check_deny_mode_for_paths(&config.paths(), env_value, || daemon_deny_mode(config))
+}
+
+fn check_deny_mode_for_paths<F>(
+    paths: &RuntimePaths,
+    env_value: Option<&str>,
+    probe: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Option<CdpDenyMode>,
+{
+    let required = required_cdp_deny_mode(paths, env_value)?;
+    if let Some(mode) = required {
+        if probe() != Some(mode) {
+            return Err(format!(
+                "daemon {:?} is running without BH_CDP_DENY={}; stop it (browser-harness restart-daemon) and retry so it restarts protected",
+                paths.name,
+                mode.as_str()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn safe_endpoint_label(endpoint: &str) -> String {
     let endpoint = endpoint.trim();
-    let authority = endpoint
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(endpoint)
-        .split('/')
-        .next()
-        .unwrap_or("<unknown>");
+    let label = safe_connection_label(endpoint);
     let mut hasher = DefaultHasher::new();
     endpoint.hash(&mut hasher);
-    format!("{authority}#{:08x}", hasher.finish() as u32)
+    format!("{label}#{:08x}", hasher.finish() as u32)
 }
 
 fn should_replace_exiting_remote_daemon(is_local: bool, adopted_pending_daemon: bool) -> bool {
@@ -1337,16 +1371,17 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        browser_launch_spec, chrome_not_running, classify_mac_approve_output,
-        daemon_launch_command, daemon_startup_error, doctor_output, ensure_cdp_endpoint_matches,
-        ensure_daemon_uses_local_browser, equivalent_cdp_endpoints, inspect_marker_is_fresh,
-        mac_approve_toggle_enabled, needs_chrome_permission_popup,
+        browser_launch_spec, check_deny_mode_for_paths, chrome_not_running,
+        classify_mac_approve_output, daemon_launch_command, daemon_startup_error, doctor_output,
+        ensure_cdp_endpoint_matches, ensure_daemon_uses_local_browser, equivalent_cdp_endpoints,
+        inspect_marker_is_fresh, mac_approve_toggle_enabled, needs_chrome_permission_popup,
         needs_chrome_remote_debugging_prompt, parse_created_profile_id,
         parse_ensure_daemon_options, parse_list_browsers_options, profile_directory_args,
-        profile_use_sync_command, requested_cdp_endpoint, resolve_daemon_name,
+        profile_use_sync_command, requested_cdp_endpoint, resolve_daemon_name, safe_endpoint_label,
         should_replace_exiting_remote_daemon, should_show_remote_live_view, EnsureDaemonOptions,
         ListBrowsersOptions,
     };
+    use bh_discovery::{persist_cdp_deny_mode, CdpDenyMode, RuntimePaths};
 
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -1752,5 +1787,55 @@ mod tests {
         } else {
             std::env::remove_var("BU_RUST_DAEMON_BIN");
         }
+    }
+
+    fn test_runtime_paths(dir: &Path, name: &str) -> RuntimePaths {
+        RuntimePaths {
+            name: name.to_string(),
+            sock: dir.join(format!("bu-{name}.sock")),
+            pid: dir.join(format!("bu-{name}.pid")),
+            cdp: dir.join(format!("bu-{name}.cdp")),
+            log: dir.join(format!("bu-{name}.log")),
+            deny: dir.join(format!("bu-{name}.deny")),
+        }
+    }
+
+    #[test]
+    fn safe_endpoint_label_strips_tokens_credentials_and_queries() {
+        let label = safe_endpoint_label("https://user:pass@b.example.test?token=SECRET-TOKEN");
+        assert!(label.starts_with("https://*.example.test#"), "{label}");
+        assert!(!label.contains("SECRET-TOKEN"), "{label}");
+        assert!(!label.contains("user:pass"), "{label}");
+    }
+
+    #[test]
+    fn check_deny_mode_enforces_tokens_sticky_per_name_off_and_typos() {
+        let dir = temp_dir("deny-mode");
+        let default_paths = test_runtime_paths(&dir, "default");
+        let other_paths = test_runtime_paths(&dir, "other");
+
+        assert!(check_deny_mode_for_paths(&default_paths, None, || None).is_ok());
+        assert!(
+            check_deny_mode_for_paths(&default_paths, Some("tokens"), || Some(CdpDenyMode::Tokens))
+                .is_ok()
+        );
+
+        let err = check_deny_mode_for_paths(&default_paths, Some("tokens"), || None).unwrap_err();
+        assert!(err.contains("running without BH_CDP_DENY=tokens"), "{err}");
+
+        persist_cdp_deny_mode(&default_paths, Some(CdpDenyMode::Tokens)).unwrap();
+        let sticky_err = check_deny_mode_for_paths(&default_paths, None, || None).unwrap_err();
+        assert!(
+            sticky_err.contains("running without BH_CDP_DENY=tokens"),
+            "{sticky_err}"
+        );
+        assert!(check_deny_mode_for_paths(&other_paths, None, || None).is_ok());
+        assert!(check_deny_mode_for_paths(&default_paths, Some("off"), || None).is_ok());
+
+        let typo_err =
+            check_deny_mode_for_paths(&default_paths, Some("token"), || None).unwrap_err();
+        assert!(typo_err.contains("not supported"), "{typo_err}");
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

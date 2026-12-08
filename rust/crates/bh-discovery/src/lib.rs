@@ -1,3 +1,5 @@
+pub mod cdp_urls;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
@@ -10,6 +12,8 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
+pub use cdp_urls::{cdp_path, cdp_replace_path, safe_connection_label};
+
 pub const DEFAULT_NAME: &str = "default";
 const NO_TOGGLE_GRACE: Duration = Duration::from_secs(3);
 const TOGGLE_BOOT_GRACE: Duration = Duration::from_secs(12);
@@ -21,6 +25,19 @@ pub const INTERNAL_PREFIXES: &[&str] = &[
     "about:",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CdpDenyMode {
+    Tokens,
+}
+
+impl CdpDenyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tokens => "tokens",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimePaths {
     pub name: String,
@@ -28,6 +45,7 @@ pub struct RuntimePaths {
     pub pid: PathBuf,
     pub cdp: PathBuf,
     pub log: PathBuf,
+    pub deny: PathBuf,
 }
 
 pub fn runtime_paths(name: Option<&str>) -> RuntimePaths {
@@ -43,7 +61,89 @@ pub fn runtime_paths(name: Option<&str>) -> RuntimePaths {
         pid: runtime_dir.join(format!("{runtime_stem}.pid")),
         cdp: runtime_dir.join(format!("{runtime_stem}.cdp")),
         log: tmp_dir.join(format!("{tmp_stem}.log")),
+        deny: runtime_dir.join(format!("{runtime_stem}.deny")),
         name: name.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DenyEnvSetting {
+    Unset,
+    Off,
+    Tokens,
+}
+
+fn parse_deny_env_setting(env_value: Option<&str>) -> Result<DenyEnvSetting, String> {
+    let normalized = env_value.unwrap_or_default().trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "" => Ok(DenyEnvSetting::Unset),
+        "off" => Ok(DenyEnvSetting::Off),
+        "tokens" => Ok(DenyEnvSetting::Tokens),
+        other => Err(format!(
+            "BH_CDP_DENY={other:?} is not supported; use 'tokens', 'off', or leave it unset"
+        )),
+    }
+}
+
+/// Resolve the daemon's effective `BH_CDP_DENY` mode:
+/// - `BH_CDP_DENY=tokens` -> `Ok(Some(CdpDenyMode::Tokens))`
+/// - `BH_CDP_DENY=off` -> `Ok(None)` (clears sticky mode on persist)
+/// - any other non-empty value -> `Err(...)` (fail closed)
+/// - unset/empty -> read sticky marker at `paths.deny` (`tokens` or fail closed if corrupt).
+pub fn resolve_cdp_deny_mode(
+    paths: &RuntimePaths,
+    env_value: Option<&str>,
+) -> Result<Option<CdpDenyMode>, String> {
+    match parse_deny_env_setting(env_value)? {
+        DenyEnvSetting::Off => Ok(None),
+        DenyEnvSetting::Tokens => Ok(Some(CdpDenyMode::Tokens)),
+        DenyEnvSetting::Unset => match fs::read_to_string(&paths.deny) {
+            Ok(raw) => {
+                let sticky = raw.trim();
+                if sticky == "tokens" {
+                    Ok(Some(CdpDenyMode::Tokens))
+                } else {
+                    Err(format!(
+                        "{} holds {sticky:?}; delete it or set BH_CDP_DENY",
+                        paths.deny.display()
+                    ))
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(format!("read {}: {err}", paths.deny.display())),
+        },
+    }
+}
+
+/// Persist or clear the per-daemon sticky `BH_CDP_DENY` marker file.
+pub fn persist_cdp_deny_mode(
+    paths: &RuntimePaths,
+    mode: Option<CdpDenyMode>,
+) -> Result<(), String> {
+    if let Some(mode) = mode {
+        if let Some(parent) = paths.deny.parent() {
+            fs::create_dir_all(parent).map_err(|err| format!("create deny marker dir: {err}"))?;
+        }
+        fs::write(&paths.deny, mode.as_str())
+            .map_err(|err| format!("write {}: {err}", paths.deny.display()))?;
+    } else if let Err(err) = fs::remove_file(&paths.deny) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("remove {}: {err}", paths.deny.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Return the required `BH_CDP_DENY` mode for a caller connecting to `paths.name`.
+/// Honors explicit `BH_CDP_DENY` (`tokens`/`off`/fail-closed typo), or the sticky marker file.
+pub fn required_cdp_deny_mode(
+    paths: &RuntimePaths,
+    env_value: Option<&str>,
+) -> Result<Option<CdpDenyMode>, String> {
+    match parse_deny_env_setting(env_value)? {
+        DenyEnvSetting::Off => Ok(None),
+        DenyEnvSetting::Tokens => Ok(Some(CdpDenyMode::Tokens)),
+        DenyEnvSetting::Unset => Ok(paths.deny.exists().then_some(CdpDenyMode::Tokens)),
     }
 }
 
@@ -323,7 +423,11 @@ pub fn get_ws_url() -> Result<String, String> {
                     );
                 }
                 Err(err) if err.contains("HTTP 404") && !ws_path.is_empty() => {
-                    return Ok(format!("ws://127.0.0.1:{port}{ws_path}"));
+                    return Ok(cdp_replace_path(
+                        &format!("http://127.0.0.1:{port}"),
+                        &ws_path,
+                        Some("ws"),
+                    ));
                 }
                 Err(_) => {}
             }
@@ -399,34 +503,87 @@ fn read_devtools_active_port(base: &PathBuf) -> Option<(u16, String)> {
     Some((port, ws_path))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CdpUrlProbeError {
+    PermissionBlocked,
+    HttpStatus(u16),
+    Transport(&'static str),
+    InvalidJson,
+    MissingWebSocketUrl,
+}
+
+impl CdpUrlProbeError {
+    fn safe_detail(&self) -> String {
+        match self {
+            Self::PermissionBlocked => "HTTP 403".to_string(),
+            Self::HttpStatus(code) => format!("HTTP {code}"),
+            Self::Transport(kind) => (*kind).to_string(),
+            Self::InvalidJson => "JSONDecodeError".to_string(),
+            Self::MissingWebSocketUrl => "KeyError".to_string(),
+        }
+    }
+}
+
 fn ws_from_cdp_url(url: &str, timeout_duration: Duration) -> Result<String, String> {
-    let (host, port) = parse_http_endpoint(url)?;
+    let profiles = default_browser_profiles();
+    ws_from_cdp_url_with_probe(
+        url,
+        timeout_duration,
+        Duration::from_secs(1),
+        &profiles,
+        |version_url| ws_from_json_version_url(version_url, Duration::from_secs(5)),
+    )
+}
+
+fn ws_from_cdp_url_with_probe<F>(
+    url: &str,
+    timeout_duration: Duration,
+    retry_sleep: Duration,
+    profiles: &[PathBuf],
+    mut probe: F,
+) -> Result<String, String>
+where
+    F: FnMut(&str) -> Result<String, CdpUrlProbeError>,
+{
+    if parse_http_endpoint(url).is_err() {
+        return Err(format!(
+            "BU_CDP_URL={} unreachable after {}s: ValueError -- is the dedicated automation Chrome running? {}",
+            safe_connection_label(url),
+            timeout_duration.as_secs(),
+            cdp_url_launch_hint()
+        ));
+    }
+    let version_url = cdp_path(url, "/json/version", None);
     let deadline = Instant::now() + timeout_duration;
     loop {
-        let last_err = match ws_from_json_version_url(url, Duration::from_secs(5)) {
+        let last_err = match probe(&version_url) {
             Ok(url) => return Ok(url),
-            Err(err) if is_permission_blocked_error(&err) => {
+            Err(CdpUrlProbeError::PermissionBlocked) => {
                 return Err(
                     "permission-blocked: Chrome is reachable, but the per-session Allow remote debugging popup has not been accepted"
                         .to_string(),
                 );
             }
-            Err(err) if err.contains("HTTP 404") => {
-                if let Some(ws_url) = ws_from_devtools_active_port(&host, port) {
+            Err(CdpUrlProbeError::HttpStatus(404)) => {
+                if let Some(ws_url) = ws_from_devtools_active_port_in(url, profiles) {
                     return Ok(ws_url);
                 }
-                err
+                CdpUrlProbeError::HttpStatus(404)
             }
             Err(err) => err,
         };
         if Instant::now() >= deadline {
             return Err(format!(
-                "BU_CDP_URL={url} unreachable after {}s: {last_err} -- is the dedicated automation Chrome running? {}",
+                "BU_CDP_URL={} unreachable after {}s: {} -- is the dedicated automation Chrome running? {}",
+                safe_connection_label(url),
                 timeout_duration.as_secs(),
+                last_err.safe_detail(),
                 cdp_url_launch_hint()
             ));
         }
-        thread::sleep(Duration::from_secs(1));
+        if !retry_sleep.is_zero() {
+            thread::sleep(retry_sleep);
+        }
     }
 }
 
@@ -446,39 +603,57 @@ fn cdp_url_launch_hint() -> &'static str {
 }
 
 fn parse_http_endpoint(url: &str) -> Result<(String, u16), String> {
-    let trimmed = url.trim().trim_end_matches('/');
-    let (scheme, without_scheme) = if let Some(rest) = trimmed.strip_prefix("http://") {
-        ("http", rest)
-    } else if let Some(rest) = trimmed.strip_prefix("https://") {
-        ("https", rest)
+    let trimmed = url.trim();
+    let (scheme, without_scheme) = if let Some((raw_scheme, rest)) = trimmed.split_once("://") {
+        if raw_scheme.eq_ignore_ascii_case("http") {
+            ("http", rest)
+        } else if raw_scheme.eq_ignore_ascii_case("https") {
+            ("https", rest)
+        } else {
+            return Err(format!(
+                "BU_CDP_URL must start with http:// or https://: {}",
+                safe_connection_label(url)
+            ));
+        }
     } else {
         return Err(format!(
-            "BU_CDP_URL must start with http:// or https://: {url}"
+            "BU_CDP_URL must start with http:// or https://: {}",
+            safe_connection_label(url)
         ));
     };
-    let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
-    if let Some(rest) = authority.strip_prefix('[') {
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(rest) = host_port.strip_prefix('[') {
         let (host, tail) = rest
             .split_once(']')
-            .ok_or_else(|| format!("invalid IPv6 BU_CDP_URL host: {url}"))?;
+            .ok_or_else(|| "invalid IPv6 BU_CDP_URL host".to_string())?;
+        if host.is_empty() {
+            return Err("invalid IPv6 BU_CDP_URL host".to_string());
+        }
         let port = if tail.is_empty() {
             default_port(scheme)
         } else {
             tail.strip_prefix(':')
-                .ok_or_else(|| format!("BU_CDP_URL invalid IPv6 port separator: {url}"))?
+                .ok_or_else(|| "BU_CDP_URL invalid IPv6 port separator".to_string())?
                 .parse::<u16>()
                 .map_err(|err| format!("BU_CDP_URL invalid port: {err}"))?
         };
         return Ok((host.to_string(), port));
     }
-    let (host, port) = if let Some((host, port)) = authority.rsplit_once(':') {
+    let (host, port) = if let Some((host, port)) = host_port.rsplit_once(':') {
         let port = port
             .parse::<u16>()
             .map_err(|err| format!("BU_CDP_URL invalid port: {err}"))?;
         (host, port)
     } else {
-        (authority, default_port(scheme))
+        (host_port, default_port(scheme))
     };
+    if host.is_empty() {
+        return Err("BU_CDP_URL missing host".to_string());
+    }
     Ok((host.to_string(), port))
 }
 
@@ -490,28 +665,59 @@ fn default_port(scheme: &str) -> u16 {
     }
 }
 
-fn ws_from_json_version_url(url: &str, timeout_duration: Duration) -> Result<String, String> {
-    let version_url = format!("{}/json/version", url.trim().trim_end_matches('/'));
+fn reqwest_error_kind(err: &reqwest::Error) -> &'static str {
+    if err.is_timeout() {
+        "TimeoutError"
+    } else if err.is_connect() {
+        "ConnectError"
+    } else if err.is_builder() {
+        "ValueError"
+    } else if err.is_decode() {
+        "DecodeError"
+    } else if err.is_redirect() {
+        "RedirectError"
+    } else if err.is_body() {
+        "BodyError"
+    } else if err.is_request() {
+        "RequestError"
+    } else {
+        "TransportError"
+    }
+}
+
+fn ws_from_json_version_url(
+    version_url: &str,
+    timeout_duration: Duration,
+) -> Result<String, CdpUrlProbeError> {
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout_duration)
         .build()
-        .map_err(|err| format!("build HTTP client: {err}"))?;
-    let response = client
-        .get(&version_url)
-        .send()
-        .map_err(|err| format!("GET {version_url}: {err}"))?;
+        .map_err(|err| CdpUrlProbeError::Transport(reqwest_error_kind(&err)))?;
+    let response = client.get(version_url).send().map_err(|err| {
+        if let Some(status) = err.status() {
+            if status.as_u16() == 403 {
+                CdpUrlProbeError::PermissionBlocked
+            } else {
+                CdpUrlProbeError::HttpStatus(status.as_u16())
+            }
+        } else {
+            CdpUrlProbeError::Transport(reqwest_error_kind(&err))
+        }
+    })?;
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("HTTP {} from /json/version", status.as_u16()));
+        return Err(if status.as_u16() == 403 {
+            CdpUrlProbeError::PermissionBlocked
+        } else {
+            CdpUrlProbeError::HttpStatus(status.as_u16())
+        });
     }
-    let value: serde_json::Value = response
-        .json()
-        .map_err(|err| format!("parse /json/version JSON: {err}"))?;
+    let value: serde_json::Value = response.json().map_err(|_| CdpUrlProbeError::InvalidJson)?;
     value
         .get("webSocketDebuggerUrl")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
-        .ok_or_else(|| "/json/version missing webSocketDebuggerUrl".to_string())
+        .ok_or(CdpUrlProbeError::MissingWebSocketUrl)
 }
 
 fn ws_from_json_version(
@@ -576,16 +782,12 @@ fn connect_host_port(
     }
 }
 
-fn ws_from_devtools_active_port(host: &str, port: u16) -> Option<String> {
-    let host_for_ws = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    default_browser_profiles().into_iter().find_map(|base| {
-        let (candidate_port, ws_path) = read_devtools_active_port(&base)?;
+fn ws_from_devtools_active_port_in(http_url: &str, profiles: &[PathBuf]) -> Option<String> {
+    let (_, port) = parse_http_endpoint(http_url).ok()?;
+    profiles.iter().find_map(|base| {
+        let (candidate_port, ws_path) = read_devtools_active_port(base)?;
         (candidate_port == port && !ws_path.is_empty())
-            .then(|| format!("ws://{host_for_ws}:{port}{ws_path}"))
+            .then(|| cdp_replace_path(http_url, &ws_path, Some("ws")))
     })
 }
 
@@ -596,14 +798,16 @@ mod tests {
     use std::net::TcpListener;
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::{
         browser_running_for_profile, cdp_url_launch_hint, config_dir, default_browser_profiles,
         devtools_port_live, get_ws_url, inspect_marker, is_internal_url,
-        is_permission_blocked_error, parse_http_endpoint, remote_debugging_toggle_profiles_in,
-        remote_debugging_user_enabled_in, runtime_paths, validate_runtime_name,
-        windows_browser_profiles,
+        is_permission_blocked_error, parse_http_endpoint, persist_cdp_deny_mode,
+        remote_debugging_toggle_profiles_in, remote_debugging_user_enabled_in,
+        required_cdp_deny_mode, resolve_cdp_deny_mode, runtime_paths, validate_runtime_name,
+        windows_browser_profiles, ws_from_cdp_url_with_probe, ws_from_devtools_active_port_in,
+        CdpDenyMode, CdpUrlProbeError, RuntimePaths,
     };
 
     fn env_lock() -> &'static Mutex<()> {
@@ -631,6 +835,7 @@ mod tests {
         assert_eq!(paths.sock.to_string_lossy(), "/tmp/bu-work.sock");
         assert_eq!(paths.pid.to_string_lossy(), "/tmp/bu-work.pid");
         assert_eq!(paths.cdp.to_string_lossy(), "/tmp/bu-work.cdp");
+        assert_eq!(paths.deny.to_string_lossy(), "/tmp/bu-work.deny");
         assert_eq!(
             paths.log.to_string_lossy(),
             std::env::temp_dir().join("bu-work.log").to_string_lossy()
@@ -889,6 +1094,14 @@ mod tests {
             parse_http_endpoint("https://cloud.example.test/devtools").unwrap(),
             ("cloud.example.test".to_string(), 443)
         );
+        assert_eq!(
+            parse_http_endpoint("https://b.session.example.test?token=abc").unwrap(),
+            ("b.session.example.test".to_string(), 443)
+        );
+        assert_eq!(
+            parse_http_endpoint("http://[::1]:9333/?token=abc#frag").unwrap(),
+            ("::1".to_string(), 9333)
+        );
     }
 
     #[test]
@@ -939,5 +1152,142 @@ mod tests {
     fn cdp_url_hint_includes_remote_debugging_launch_flags() {
         assert!(cdp_url_launch_hint().contains("--remote-debugging-port=<port>"));
         assert!(cdp_url_launch_hint().contains("--user-data-dir=<dedicated dir>"));
+    }
+
+    #[test]
+    fn unreachable_cdp_url_error_omits_token_and_reports_only_status_or_type() {
+        let token = format!("{}-_", "A".repeat(41));
+        let cdp_url = format!("https://b.session.example.test?token={token}");
+
+        let cases = [
+            (CdpUrlProbeError::Transport("ConnectError"), "ConnectError"),
+            (CdpUrlProbeError::Transport("TimeoutError"), "TimeoutError"),
+            (CdpUrlProbeError::HttpStatus(502), "HTTP 502"),
+            (CdpUrlProbeError::InvalidJson, "JSONDecodeError"),
+        ];
+
+        for (probe_err, expected_detail) in cases {
+            let mut seen_url = String::new();
+            let err = ws_from_cdp_url_with_probe(
+                &cdp_url,
+                Duration::from_secs(0),
+                Duration::from_secs(0),
+                &[],
+                |version_url| {
+                    seen_url = version_url.to_string();
+                    Err(probe_err.clone())
+                },
+            )
+            .unwrap_err();
+
+            assert_eq!(
+                seen_url,
+                format!("https://b.session.example.test/json/version?token={token}")
+            );
+            assert!(
+                err.contains(&format!("unreachable after 0s: {expected_detail} --")),
+                "unexpected error: {err}"
+            );
+            assert!(err.contains("BU_CDP_URL=https://*.example.test"));
+            assert!(!err.contains(&token), "token leaked in error: {err}");
+        }
+
+        let bad_url = format!("b.session.example.test?token={token}");
+        let err = ws_from_cdp_url_with_probe(
+            &bad_url,
+            Duration::from_secs(0),
+            Duration::from_secs(0),
+            &[],
+            |_| Ok("ws://unused".to_string()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("BU_CDP_URL=<redacted-cdp-endpoint> unreachable after 0s: ValueError --")
+        );
+        assert!(
+            !err.contains(&token),
+            "token leaked in bad URL error: {err}"
+        );
+    }
+
+    #[test]
+    fn devtools_active_port_fallback_keeps_token_query() {
+        let profile = temp_profile("active-port-token");
+        fs::write(
+            profile.join("DevToolsActivePort"),
+            "9333\n/devtools/browser/id\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            ws_from_devtools_active_port_in("http://[::1]:9333/?token=abc", &[profile.clone()])
+                .as_deref(),
+            Some("ws://[::1]:9333/devtools/browser/id?token=abc")
+        );
+        assert_eq!(
+            ws_from_devtools_active_port_in(
+                "http://127.0.0.1:9333/json/version?token=abc",
+                &[profile.clone()]
+            )
+            .as_deref(),
+            Some("ws://127.0.0.1:9333/devtools/browser/id?token=abc")
+        );
+
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    fn test_runtime_paths(root: &Path, name: &str) -> RuntimePaths {
+        RuntimePaths {
+            name: name.to_string(),
+            sock: root.join(format!("bu-{name}.sock")),
+            pid: root.join(format!("bu-{name}.pid")),
+            cdp: root.join(format!("bu-{name}.cdp")),
+            log: root.join(format!("bu-{name}.log")),
+            deny: root.join(format!("bu-{name}.deny")),
+        }
+    }
+
+    #[test]
+    fn cdp_deny_mode_handles_env_sticky_marker_isolation_and_fail_closed_errors() {
+        let root = temp_profile("deny-mode");
+        let paths_a = test_runtime_paths(&root, "a");
+        let paths_b = test_runtime_paths(&root, "b");
+
+        assert_eq!(resolve_cdp_deny_mode(&paths_a, None).unwrap(), None);
+        assert_eq!(resolve_cdp_deny_mode(&paths_a, Some("  ")).unwrap(), None);
+        assert_eq!(
+            resolve_cdp_deny_mode(&paths_a, Some(" Tokens ")).unwrap(),
+            Some(CdpDenyMode::Tokens)
+        );
+        for typo in ["token", "1", "on", "fetch"] {
+            assert!(resolve_cdp_deny_mode(&paths_a, Some(typo)).is_err());
+            assert!(required_cdp_deny_mode(&paths_a, Some(typo)).is_err());
+        }
+
+        persist_cdp_deny_mode(&paths_a, Some(CdpDenyMode::Tokens)).unwrap();
+        assert_eq!(fs::read_to_string(&paths_a.deny).unwrap(), "tokens");
+        assert_eq!(
+            resolve_cdp_deny_mode(&paths_a, None).unwrap(),
+            Some(CdpDenyMode::Tokens)
+        );
+        assert_eq!(
+            required_cdp_deny_mode(&paths_a, None).unwrap(),
+            Some(CdpDenyMode::Tokens)
+        );
+        assert_eq!(resolve_cdp_deny_mode(&paths_b, None).unwrap(), None);
+        assert_eq!(required_cdp_deny_mode(&paths_b, None).unwrap(), None);
+
+        assert_eq!(resolve_cdp_deny_mode(&paths_a, Some("off")).unwrap(), None);
+        assert_eq!(required_cdp_deny_mode(&paths_a, Some("off")).unwrap(), None);
+        persist_cdp_deny_mode(&paths_a, None).unwrap();
+        assert!(!paths_a.deny.exists());
+        assert_eq!(resolve_cdp_deny_mode(&paths_a, None).unwrap(), None);
+
+        fs::write(&paths_a.deny, "garbage").unwrap();
+        let corrupt_err = resolve_cdp_deny_mode(&paths_a, None).unwrap_err();
+        assert!(corrupt_err.contains("garbage"));
+        assert_eq!(resolve_cdp_deny_mode(&paths_a, Some("off")).unwrap(), None);
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

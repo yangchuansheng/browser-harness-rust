@@ -1,4 +1,6 @@
-use std::collections::VecDeque;
+pub mod cdp_deny;
+
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
@@ -12,7 +14,10 @@ use std::thread;
 use std::time::Duration;
 
 use bh_cdp::{is_browser_level_method, CdpClient, CdpEvent};
-use bh_discovery::{get_ws_url, inspect_marker, is_internal_url, runtime_paths, RuntimePaths};
+use bh_discovery::{
+    get_ws_url, inspect_marker, is_internal_url, persist_cdp_deny_mode, runtime_paths,
+    safe_connection_label, CdpDenyMode, RuntimePaths,
+};
 use bh_protocol::{
     DaemonRequest, DaemonResponse, MAX_REQUEST_BYTES, META_CLICK, META_CLOSE_TAB,
     META_CONFIGURE_DOWNLOADS, META_CONNECTION_STATUS, META_CURRENT_TAB, META_DISPATCH_KEY,
@@ -44,6 +49,7 @@ pub struct DaemonConfig {
     pub event_capacity: usize,
     pub remote_browser_id: Option<String>,
     pub browser_use_api_key: Option<String>,
+    pub cdp_deny: Option<CdpDenyMode>,
 }
 
 impl DaemonConfig {
@@ -53,6 +59,7 @@ impl DaemonConfig {
             event_capacity: DEFAULT_EVENT_CAPACITY,
             remote_browser_id: None,
             browser_use_api_key: None,
+            cdp_deny: None,
         }
     }
 
@@ -108,6 +115,8 @@ pub struct DaemonState {
     pub events: VecDeque<Value>,
     dedicated_target_id: Option<String>,
     session_replacements: VecDeque<(String, String)>,
+    attached_sessions: HashMap<String, String>,
+    target_infos: HashMap<String, Value>,
 }
 
 impl DaemonState {
@@ -117,13 +126,36 @@ impl DaemonState {
     }
 
     pub fn set_attachment(&mut self, session_id: impl Into<String>, target_id: impl Into<String>) {
-        self.session_id = Some(session_id.into());
-        self.target_id = Some(target_id.into());
+        let session_id = session_id.into();
+        let target_id = target_id.into();
+        self.attached_sessions
+            .insert(session_id.clone(), target_id.clone());
+        self.session_id = Some(session_id);
+        self.target_id = Some(target_id);
     }
 
     pub fn clear_session(&mut self) {
         self.session_id = None;
         self.target_id = None;
+    }
+
+    fn bind_session(&mut self, session_id: impl Into<String>, target_id: impl Into<String>) {
+        self.attached_sessions
+            .insert(session_id.into(), target_id.into());
+    }
+
+    fn unbind_session(&mut self, session_id: &str) {
+        self.attached_sessions.remove(session_id);
+    }
+
+    fn record_target_info(&mut self, info: Value) {
+        if let Some(target_id) = info.get("targetId").and_then(Value::as_str) {
+            self.target_infos.insert(target_id.to_string(), info);
+        }
+    }
+
+    fn remove_target_info(&mut self, target_id: &str) {
+        self.target_infos.remove(target_id);
     }
 
     fn replacement_for(&self, stale_session: &str) -> Option<String> {
@@ -202,6 +234,12 @@ impl Daemon {
             .and_then(Value::as_array)
             .cloned()
             .ok_or_else(|| "Target.getTargets missing targetInfos".to_string())?;
+        {
+            let mut state = self.state.lock().await;
+            for target in &targets {
+                state.record_target_info(target.clone());
+            }
+        }
 
         if self.config.uses_dedicated_tab() {
             if self.config.browser_kind() == "local" {
@@ -264,19 +302,32 @@ impl Daemon {
         }
 
         let mut take_over_inspect = false;
+        let deny_active = self.config.cdp_deny.is_some();
         let reusable = targets
             .iter()
-            .find(|target| is_real_page(target))
-            .or_else(|| targets.iter().find(|target| is_reusable_blank_page(target)))
+            .find(|target| {
+                is_real_page(target)
+                    && (!deny_active || cdp_deny::target_denied(target, None).is_none())
+            })
             .or_else(|| {
-                targets
-                    .iter()
-                    .find(|target| is_reusable_new_tab_page(target))
+                targets.iter().find(|target| {
+                    is_reusable_blank_page(target)
+                        && (!deny_active || cdp_deny::target_denied(target, None).is_none())
+                })
+            })
+            .or_else(|| {
+                (!deny_active)
+                    .then(|| {
+                        targets
+                            .iter()
+                            .find(|target| is_reusable_new_tab_page(target))
+                    })
+                    .flatten()
             })
             .cloned();
         let page = if let Some(page) = reusable {
             page
-        } else if harness_opened_inspect() {
+        } else if !deny_active && harness_opened_inspect() {
             if let Some(page) = targets
                 .iter()
                 .find(|target| is_inspect_tab(target))
@@ -357,7 +408,7 @@ impl Daemon {
             .cdp
             .send_raw(
                 "Target.createTarget",
-                create_target_params("about:blank"),
+                create_target_params("about:blank", self.config.browser_kind()),
                 None,
             )
             .await?;
@@ -369,7 +420,9 @@ impl Daemon {
             &self.config,
             &format!("no real pages found, created about:blank ({target_id})"),
         );
-        Ok(json!({"targetId": target_id, "url": "about:blank", "type": "page"}))
+        let info = json!({"targetId": target_id, "url": "about:blank", "type": "page"});
+        self.state.lock().await.record_target_info(info.clone());
+        Ok(info)
     }
 
     async fn first_real_page(&self) -> Result<Option<Value>, String> {
@@ -392,6 +445,11 @@ impl Daemon {
         replaces_session: Option<&str>,
         enable_domains: bool,
     ) -> Result<String, String> {
+        if self.config.cdp_deny.is_some() {
+            if let Some(denied) = self.attach_denied(Some(target_id), None).await {
+                return Err(denied);
+            }
+        }
         let attached = self
             .cdp
             .send_raw(
@@ -483,6 +541,62 @@ impl Daemon {
         self.state.lock().await.target_id.clone()
     }
 
+    async fn attach_denied(&self, target_id: Option<&str>, method: Option<&str>) -> Option<String> {
+        let Some(target_id) = target_id.filter(|value| !value.is_empty()) else {
+            return Some(cdp_deny::blocked(&format!(
+                "{} without a targetId",
+                method.unwrap_or("Target.attachToTarget")
+            )));
+        };
+        let info = match self
+            .cdp
+            .send_raw("Target.getTargetInfo", json!({"targetId": target_id}), None)
+            .await
+        {
+            Ok(result) => result.get("targetInfo").cloned().unwrap_or(Value::Null),
+            Err(err) => return Some(err),
+        };
+        if info.get("targetId").and_then(Value::as_str) != Some(target_id) {
+            return Some(cdp_deny::blocked(
+                "Target.attachToTarget on an unknown target",
+            ));
+        }
+        self.state.lock().await.record_target_info(info.clone());
+        cdp_deny::target_denied(&info, method)
+    }
+
+    async fn session_denied(&self, session_id: &str, method: &str) -> Option<String> {
+        let (target_id, target_info) = {
+            let state = self.state.lock().await;
+            let target_id = state.attached_sessions.get(session_id).cloned();
+            let target_info = target_id
+                .as_deref()
+                .and_then(|tid| state.target_infos.get(tid).cloned());
+            (target_id, target_info)
+        };
+        if target_id.is_none() {
+            return Some(cdp_deny::blocked(&format!(
+                "{method} on a session not attached through this daemon"
+            )));
+        }
+        target_info
+            .as_ref()
+            .and_then(|info| cdp_deny::target_denied(info, Some(method)))
+    }
+
+    async fn current_target_denied(&self, method: &str) -> Option<String> {
+        let target_info = {
+            let state = self.state.lock().await;
+            state
+                .target_id
+                .as_deref()
+                .and_then(|tid| state.target_infos.get(tid).cloned())
+        };
+        target_info
+            .as_ref()
+            .and_then(|info| cdp_deny::target_denied(info, Some(method)))
+    }
+
     async fn ensure_session(&self) -> Result<String, String> {
         if let Some(session_id) = self.current_session().await {
             return Ok(session_id);
@@ -515,6 +629,11 @@ impl Daemon {
         params: Value,
         session_id: Option<String>,
     ) -> Result<Value, String> {
+        if self.config.cdp_deny.is_some() {
+            if let Some(denied) = self.current_target_denied(method).await {
+                return Err(denied);
+            }
+        }
         let current_session = self.current_session().await;
         match self
             .cdp
@@ -671,6 +790,14 @@ impl Daemon {
     }
 
     async fn switch_tab_result(&self, target_id: &str, activate: bool) -> Result<Value, String> {
+        if self.config.cdp_deny.is_some() {
+            if let Some(denied) = self
+                .attach_denied(Some(target_id), Some("switch_tab"))
+                .await
+            {
+                return Err(denied);
+            }
+        }
         let session_id = {
             let _session_guard = self.session_state_lock.lock().await;
             if let Some(session_id) = self.current_session().await {
@@ -693,6 +820,11 @@ impl Daemon {
     }
 
     async fn new_tab_result(&self, url: &str) -> Result<Value, String> {
+        if self.config.cdp_deny.is_some() {
+            if let Some(denied) = cdp_deny::cdp_denied("Page.navigate", &json!({"url": url})) {
+                return Err(denied);
+            }
+        }
         if url != "about:blank" {
             if let Some(target_id) = self.current_target().await {
                 if let Ok(info) = self
@@ -727,7 +859,7 @@ impl Daemon {
             .cdp
             .send_raw(
                 "Target.createTarget",
-                create_target_params("about:blank"),
+                create_target_params("about:blank", self.config.browser_kind()),
                 None,
             )
             .await?;
@@ -922,12 +1054,22 @@ impl Daemon {
     }
 
     async fn goto_result(&self, url: &str) -> Result<Value, String> {
+        if self.config.cdp_deny.is_some() {
+            if let Some(denied) = cdp_deny::cdp_denied("Page.navigate", &json!({"url": url})) {
+                return Err(denied);
+            }
+        }
         let session_id = self.ensure_session().await?;
         self.send_with_retry("Page.navigate", json!({"url": url}), Some(session_id))
             .await
     }
 
     async fn attach_transient_target(&self, target_id: &str) -> Result<String, String> {
+        if self.config.cdp_deny.is_some() {
+            if let Some(denied) = self.attach_denied(Some(target_id), None).await {
+                return Err(denied);
+            }
+        }
         let attached = self
             .cdp
             .send_raw(
@@ -941,11 +1083,16 @@ impl Daemon {
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| "Target.attachToTarget missing sessionId".to_string())?;
+        self.state
+            .lock()
+            .await
+            .bind_session(session_id.clone(), target_id.to_string());
         self.enable_session_domains(&session_id).await;
         Ok(session_id)
     }
 
     async fn detach_transient_target(&self, session_id: &str) -> Result<(), String> {
+        self.state.lock().await.unbind_session(session_id);
         self.cdp
             .send_raw(
                 "Target.detachFromTarget",
@@ -1150,16 +1297,18 @@ impl Daemon {
     }
 
     async fn configure_downloads_result(&self, download_path: &str) -> Result<Value, String> {
+        let params = json!({
+            "behavior": "allow",
+            "downloadPath": download_path,
+            "eventsEnabled": true
+        });
+        if self.config.cdp_deny.is_some() {
+            if let Some(denied) = cdp_deny::cdp_denied("Browser.setDownloadBehavior", &params) {
+                return Err(denied);
+            }
+        }
         self.cdp
-            .send_raw(
-                "Browser.setDownloadBehavior",
-                json!({
-                    "behavior": "allow",
-                    "downloadPath": download_path,
-                    "eventsEnabled": true
-                }),
-                None,
-            )
+            .send_raw("Browser.setDownloadBehavior", params, None)
             .await?;
         Ok(Value::Null)
     }
@@ -1317,6 +1466,13 @@ impl Daemon {
         files: &[String],
         target_id: Option<&str>,
     ) -> Result<Value, String> {
+        if self.config.cdp_deny.is_some() {
+            if let Some(denied) =
+                cdp_deny::cdp_denied("DOM.setFileInputFiles", &json!({"files": files}))
+            {
+                return Err(denied);
+            }
+        }
         let session_id = if let Some(target_id) = target_id {
             self.attach_transient_target(target_id).await?
         } else {
@@ -1382,11 +1538,16 @@ impl Daemon {
     }
 
     async fn get_cookies_result(&self, urls: Option<&[String]>) -> Result<Value, String> {
-        let session_id = self.ensure_session().await?;
         let params = urls
             .filter(|urls| !urls.is_empty())
             .map(|urls| json!({ "urls": urls }))
             .unwrap_or_else(|| json!({}));
+        if self.config.cdp_deny.is_some() {
+            if let Some(denied) = cdp_deny::cdp_denied("Network.getCookies", &params) {
+                return Err(denied);
+            }
+        }
+        let session_id = self.ensure_session().await?;
         let result = self
             .send_with_retry("Network.getCookies", params, Some(session_id))
             .await?;
@@ -1410,9 +1571,7 @@ impl Daemon {
     async fn handle_request(&self, request: DaemonRequest) -> DaemonResponse {
         match request.meta.as_deref() {
             Some(META_PING) => DaemonResponse {
-                result: Some(
-                    json!({"pong": true, "pid": std::process::id(), "browser_kind": self.config.browser_kind(), "protocol": PROTOCOL_VERSION}),
-                ),
+                result: Some(ping_payload(&self.config)),
                 ..DaemonResponse::default()
             },
             Some(META_DRAIN_EVENTS) => {
@@ -1428,19 +1587,49 @@ impl Daemon {
                 ..DaemonResponse::default()
             },
             Some(META_SET_SESSION) => {
+                let requested_target_id = request.target_id.clone().or_else(|| {
+                    request
+                        .params
+                        .as_ref()?
+                        .get("target_id")?
+                        .as_str()
+                        .map(str::to_string)
+                });
+                if self.config.cdp_deny.is_some() && request.session_id.is_some() {
+                    let Some(target_id) = requested_target_id.as_deref() else {
+                        return DaemonResponse {
+                            error: Some(cdp_deny::blocked(
+                                "set_session on a session not attached to that tab through this daemon",
+                            )),
+                            ..DaemonResponse::default()
+                        };
+                    };
+                    if let Some(denied) = self
+                        .attach_denied(Some(target_id), Some("set_session"))
+                        .await
+                    {
+                        return DaemonResponse {
+                            error: Some(denied),
+                            ..DaemonResponse::default()
+                        };
+                    }
+                    let sid = request.session_id.as_deref().unwrap_or_default();
+                    let bound = self.state.lock().await.attached_sessions.get(sid).cloned();
+                    if bound.as_deref() != Some(target_id) {
+                        return DaemonResponse {
+                            error: Some(cdp_deny::blocked(
+                                "set_session on a session not attached to that tab through this daemon",
+                            )),
+                            ..DaemonResponse::default()
+                        };
+                    }
+                }
                 let (old_session, new_session) = {
                     let _session_guard = self.session_state_lock.lock().await;
                     let old_session = self.current_session().await;
                     let mut state = self.state.lock().await;
                     if let Some(session_id) = request.session_id.clone() {
-                        if let Some(target_id) = request.target_id.clone().or_else(|| {
-                            request
-                                .params
-                                .as_ref()?
-                                .get("target_id")?
-                                .as_str()
-                                .map(str::to_string)
-                        }) {
+                        if let Some(target_id) = requested_target_id {
                             state.set_attachment(session_id, target_id);
                         } else {
                             state.set_session(session_id);
@@ -2152,8 +2341,46 @@ impl Daemon {
             };
         };
         let params = request.params.clone().unwrap_or_else(|| json!({}));
+        if self.config.cdp_deny.is_some() {
+            if let Some(denied) = cdp_deny::cdp_denied(&method, &params) {
+                return DaemonResponse {
+                    error: Some(denied),
+                    ..DaemonResponse::default()
+                };
+            }
+        }
         let browser_level = is_browser_level_method(&method);
         let explicit_session = request.session_id.is_some();
+        if self.config.cdp_deny.is_some() {
+            if method.starts_with("Target.") && cdp_deny::is_guarded_target_method(&method) {
+                let target_id = params.get("targetId").and_then(Value::as_str);
+                let deny_verb = if method == "Target.attachToTarget" {
+                    None
+                } else {
+                    Some(method.as_str())
+                };
+                if let Some(denied) = self.attach_denied(target_id, deny_verb).await {
+                    return DaemonResponse {
+                        error: Some(denied),
+                        ..DaemonResponse::default()
+                    };
+                }
+            } else if !browser_level {
+                if let Some(sid) = request.session_id.as_deref() {
+                    if let Some(denied) = self.session_denied(sid, &method).await {
+                        return DaemonResponse {
+                            error: Some(denied),
+                            ..DaemonResponse::default()
+                        };
+                    }
+                } else if let Some(denied) = self.current_target_denied(&method).await {
+                    return DaemonResponse {
+                        error: Some(denied),
+                        ..DaemonResponse::default()
+                    };
+                }
+            }
+        }
         let current_session = self.current_session().await;
         let session_id = if browser_level {
             None
@@ -2163,17 +2390,31 @@ impl Daemon {
 
         let result = if browser_level || explicit_session {
             self.cdp
-                .send_raw(&method, params, session_id.as_deref())
+                .send_raw(&method, params.clone(), session_id.as_deref())
                 .await
         } else {
-            self.send_with_retry(&method, params, session_id).await
+            self.send_with_retry(&method, params.clone(), session_id)
+                .await
         };
 
         match result {
-            Ok(result) => DaemonResponse {
-                result: Some(result),
-                ..DaemonResponse::default()
-            },
+            Ok(result) => {
+                if method == "Target.attachToTarget" {
+                    if let (Some(sid), Some(tid)) = (
+                        result.get("sessionId").and_then(Value::as_str),
+                        params.get("targetId").and_then(Value::as_str),
+                    ) {
+                        self.state
+                            .lock()
+                            .await
+                            .bind_session(sid.to_string(), tid.to_string());
+                    }
+                }
+                DaemonResponse {
+                    result: Some(result),
+                    ..DaemonResponse::default()
+                }
+            }
             Err(err) => DaemonResponse {
                 error: Some(err),
                 ..DaemonResponse::default()
@@ -2183,21 +2424,57 @@ impl Daemon {
 
     async fn handle_event(&self, event: CdpEvent) {
         let method = event.method.clone();
-        let params = event.params.clone();
+        let raw_params = event.params.clone();
         let session_id = event.session_id.clone();
         let current_session = {
             let mut state = self.state.lock().await;
-            push_event(
-                &mut state.events,
-                json!({
-                    "method": method,
-                    "params": params,
-                    "session_id": session_id,
-                }),
-                self.config.event_capacity,
-            );
             match method.as_str() {
-                "Page.javascriptDialogOpening" => state.dialog = Some(params),
+                "Target.targetCreated" | "Target.targetInfoChanged" => {
+                    if let Some(info) = raw_params.get("targetInfo").cloned() {
+                        state.record_target_info(info);
+                    }
+                }
+                "Target.targetDestroyed" => {
+                    if let Some(target_id) = raw_params.get("targetId").and_then(Value::as_str) {
+                        state.remove_target_info(target_id);
+                    }
+                }
+                "Target.attachedToTarget" => {
+                    if let (Some(sid), Some(info)) = (
+                        raw_params.get("sessionId").and_then(Value::as_str),
+                        raw_params.get("targetInfo").cloned(),
+                    ) {
+                        if let Some(target_id) = info.get("targetId").and_then(Value::as_str) {
+                            state.bind_session(sid.to_string(), target_id.to_string());
+                        }
+                        state.record_target_info(info);
+                    }
+                }
+                "Target.detachedFromTarget" => {
+                    if let Some(sid) = raw_params.get("sessionId").and_then(Value::as_str) {
+                        state.unbind_session(sid);
+                    }
+                }
+                _ => {}
+            }
+            let buffered_params = if self.config.cdp_deny.is_some() {
+                cdp_deny::scrub_event(&method, raw_params.clone())
+            } else {
+                Some(raw_params.clone())
+            };
+            if let Some(params) = buffered_params {
+                push_event(
+                    &mut state.events,
+                    json!({
+                        "method": method,
+                        "params": params,
+                        "session_id": session_id,
+                    }),
+                    self.config.event_capacity,
+                );
+            }
+            match method.as_str() {
+                "Page.javascriptDialogOpening" => state.dialog = Some(raw_params),
                 "Page.javascriptDialogClosed" => state.dialog = None,
                 _ => {}
             }
@@ -2491,6 +2768,7 @@ fn stop_action(
 
 pub async fn serve(config: &DaemonConfig) -> Result<(), String> {
     let paths = config.paths();
+    persist_cdp_deny_mode(&paths, config.cdp_deny)?;
     let _ = fs::remove_file(&paths.sock);
 
     let url = get_ws_url()?;
@@ -2509,6 +2787,12 @@ pub async fn serve(config: &DaemonConfig) -> Result<(), String> {
     write_cdp_endpoint(config, &url)?;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let daemon = Daemon::new(config.clone(), cdp.clone(), shutdown_tx);
+    let _ = cdp
+        .send_raw("Target.setDiscoverTargets", json!({"discover": true}), None)
+        .await;
+    if config.cdp_deny.is_some() {
+        log_line(config, "BH_CDP_DENY=tokens active");
+    }
     daemon.attach_first_page().await?;
 
     let listener = UnixListener::bind(&paths.sock).map_err(|err| format!("bind socket: {err}"))?;
@@ -2682,8 +2966,22 @@ fn idle_timeout() -> Option<Duration> {
     Some(Duration::from_secs_f64(seconds))
 }
 
-fn create_target_params(url: &str) -> Value {
-    json!({"url": url, "background": true})
+fn ping_payload(config: &DaemonConfig) -> Value {
+    json!({
+        "pong": true,
+        "pid": std::process::id(),
+        "browser_kind": config.browser_kind(),
+        "protocol": PROTOCOL_VERSION,
+        "cdp_deny": config.cdp_deny.map(CdpDenyMode::as_str),
+    })
+}
+
+fn create_target_params(url: &str, browser_kind: &str) -> Value {
+    if browser_kind == "cloud" {
+        json!({"url": url, "background": true, "newWindow": true})
+    } else {
+        json!({"url": url, "background": true})
+    }
 }
 
 fn find_named_page(
@@ -2912,18 +3210,7 @@ fn printable_key_fields(ch: char) -> Option<(i64, String)> {
 }
 
 fn redact_cdp_endpoint(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
-        return "<redacted-cdp-endpoint>".to_string();
-    };
-    let scheme = &url[..scheme_end];
-    let authority = &url[scheme_end + 3..];
-    let authority = authority.split('/').next().unwrap_or_default();
-    let host = authority.rsplit('@').next().unwrap_or_default();
-    if host.is_empty() {
-        "<redacted-cdp-endpoint>".to_string()
-    } else {
-        format!("{scheme}://{host}/<redacted>")
-    }
+    safe_connection_label(url)
 }
 
 fn push_event(events: &mut VecDeque<Value>, event: Value, capacity: usize) {
@@ -3025,6 +3312,44 @@ fn encode_base64_standard(bytes: &[u8]) -> String {
     out
 }
 
+pub fn ping_daemon(config: &DaemonConfig) -> Result<Value, String> {
+    let mut stream =
+        UnixStream::connect(config.paths().sock).map_err(|err| format!("connect socket: {err}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|err| format!("set socket read timeout: {err}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|err| format!("set socket write timeout: {err}"))?;
+    stream
+        .write_all(b"{\"meta\":\"ping\"}\n")
+        .map_err(|err| format!("write ping request: {err}"))?;
+    let mut response = Vec::new();
+    loop {
+        let mut chunk = [0_u8; 1024];
+        let read = stream
+            .read(&mut chunk)
+            .map_err(|err| format!("read ping response: {err}"))?;
+        if read == 0 {
+            break;
+        }
+        response.extend_from_slice(&chunk[..read]);
+        if response.ends_with(b"\n") {
+            break;
+        }
+    }
+    let text =
+        String::from_utf8(response).map_err(|err| format!("ping response was not utf-8: {err}"))?;
+    let parsed: DaemonResponse = serde_json::from_str(text.trim())
+        .map_err(|err| format!("invalid ping response JSON: {err}"))?;
+    if let Some(error) = parsed.error {
+        return Err(error);
+    }
+    parsed
+        .result
+        .ok_or_else(|| "ping response missing result".to_string())
+}
+
 fn request_shutdown(config: &DaemonConfig) -> Result<(), String> {
     let mut stream =
         UnixStream::connect(config.paths().sock).map_err(|err| format!("connect socket: {err}"))?;
@@ -3090,13 +3415,14 @@ mod tests {
         can_reuse_for_new_tab, combine_target_js_result, create_target_params,
         detach_reports_missing_session, encode_base64_standard, find_named_page, is_inspect_tab,
         is_real_page, is_reusable_blank_page, is_reusable_new_tab_page, key_fields, log_tail,
-        pending_generation, png_dimensions_from_base64, press_key_effective_modifiers,
-        process_start_fingerprint, publish_pending_generation, push_event, redact_cdp_endpoint,
-        should_retry_early_403, shrink_png_data_url, stop_action, stop_best_effort, stop_remote,
-        tab_marker_enabled, tab_summary, write_cdp_endpoint, DaemonConfig, DaemonState,
-        PendingGeneration, StopAction, EARLY_403_RETRIES, EARLY_403_WINDOW,
-        MAX_SESSION_REPLACEMENTS,
+        pending_generation, ping_payload, png_dimensions_from_base64,
+        press_key_effective_modifiers, process_start_fingerprint, publish_pending_generation,
+        push_event, redact_cdp_endpoint, should_retry_early_403, shrink_png_data_url, stop_action,
+        stop_best_effort, stop_remote, tab_marker_enabled, tab_summary, write_cdp_endpoint,
+        DaemonConfig, DaemonState, PendingGeneration, StopAction, EARLY_403_RETRIES,
+        EARLY_403_WINDOW, MAX_SESSION_REPLACEMENTS,
     };
+    use bh_discovery::CdpDenyMode;
 
     fn test_config(label: &str) -> DaemonConfig {
         let now = SystemTime::now()
@@ -3298,11 +3624,27 @@ mod tests {
     }
 
     #[test]
-    fn target_creation_stays_in_the_background() {
+    fn target_creation_opens_own_window_only_for_cloud_browsers() {
         assert_eq!(
-            create_target_params("about:blank"),
+            create_target_params("about:blank", "cloud"),
+            json!({"url": "about:blank", "background": true, "newWindow": true})
+        );
+        assert_eq!(
+            create_target_params("about:blank", "local"),
             json!({"url": "about:blank", "background": true})
         );
+        assert_eq!(
+            create_target_params("about:blank", "cdp"),
+            json!({"url": "about:blank", "background": true})
+        );
+    }
+
+    #[test]
+    fn ping_payload_reports_cdp_deny_mode() {
+        let mut config = test_config("ping-deny");
+        assert_eq!(ping_payload(&config)["cdp_deny"], Value::Null);
+        config.cdp_deny = Some(CdpDenyMode::Tokens);
+        assert_eq!(ping_payload(&config)["cdp_deny"], json!("tokens"));
     }
 
     #[test]
@@ -3526,7 +3868,15 @@ mod tests {
     fn cdp_endpoint_logging_removes_credentials_and_paths() {
         assert_eq!(
             redact_cdp_endpoint("wss://user:secret@example.com/session/token?x=1"),
-            "wss://example.com/<redacted>"
+            "wss://example.com"
+        );
+        assert_eq!(
+            redact_cdp_endpoint("https://b.session.example.test?token=SECRET"),
+            "https://*.example.test"
+        );
+        assert_eq!(
+            redact_cdp_endpoint("b.session.example.test?token=SECRET"),
+            "<redacted-cdp-endpoint>"
         );
     }
 }

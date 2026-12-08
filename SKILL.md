@@ -306,6 +306,20 @@ Chrome / Browser Use cloud -> CDP WS -> bhd -> /tmp/bu-<NAME>.sock -> bhrun / bh
 - `BU_CDP_WS` overrides local Chrome discovery for remote browsers.
 - `BU_CDP_URL` points at a DevTools HTTP endpoint such as `http://127.0.0.1:9222`.
 - `BU_BROWSER_ID` + `BROWSER_USE_API_KEY` lets the daemon stop a Browser Use cloud browser on shutdown.
+- Orchestrators using browser tokens can start the daemon with `BH_CDP_DENY=tokens`.
+  The daemon then passes only allowlisted CDP domains/methods (no `Fetch`,
+  `Tracing`, `IO`, `Security`, `Target.openDevTools`, `createBrowserContext`,
+  `setAutoAttach`, and no CDP methods that return response/post bodies or
+  cookies; page JS can still read what the page can), refuses sessions on `devtools:`,
+  `chrome:`, extension and browser-UI targets, limits uploads/downloads to
+  `BH_UPLOAD_DIR`/`BH_DOWNLOAD_DIR`, and drops `*ExtraInfo` events from
+  `drain-events`. The mode belongs to that daemon (`BU_NAME`) and covers every
+  caller that shares it; it sticks for that name across respawns
+  (to clear it, stop the daemon with `browser-harness restart-daemon` and start it
+  once with `BH_CDP_DENY=off`), and a caller that requires it is refused a
+  daemon running without it. It is a speed bump, not a security boundary:
+  the real value is only safe if the swap happens outside Chrome and responses
+  never echo it.
 
 ## Feedback
 

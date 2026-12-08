@@ -5,13 +5,14 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bh_discovery::{required_cdp_deny_mode, runtime_paths, RuntimePaths};
 use bh_protocol::{
     DaemonRequest, DaemonResponse, META_CLICK, META_CLOSE_TAB, META_CONFIGURE_DOWNLOADS,
     META_CURRENT_TAB, META_DISPATCH_KEY, META_DRAIN_EVENTS, META_ENSURE_REAL_TAB, META_GET_COOKIES,
     META_GOTO, META_HANDLE_DIALOG, META_IFRAME_TARGET, META_JS, META_LIST_TABS, META_MOUSE_DOWN,
-    META_MOUSE_MOVE, META_MOUSE_UP, META_NEW_TAB, META_PAGE_INFO, META_PRESS_KEY, META_PRINT_PDF,
-    META_SCREENSHOT, META_SCROLL, META_SESSION, META_SET_COOKIES, META_SET_VIEWPORT,
-    META_SWITCH_TAB, META_TYPE_TEXT, META_UPLOAD_FILE, META_WAIT_FOR_LOAD,
+    META_MOUSE_MOVE, META_MOUSE_UP, META_NEW_TAB, META_PAGE_INFO, META_PING, META_PRESS_KEY,
+    META_PRINT_PDF, META_SCREENSHOT, META_SCROLL, META_SESSION, META_SET_COOKIES,
+    META_SET_VIEWPORT, META_SWITCH_TAB, META_TYPE_TEXT, META_UPLOAD_FILE, META_WAIT_FOR_LOAD,
 };
 use bh_wasm_host::{
     console_event_matches, default_manifest, default_runner_config, event_matches_filter,
@@ -1933,8 +1934,56 @@ fn send_daemon_request(
     daemon_name: &str,
     request: &DaemonRequest,
 ) -> Result<DaemonResponse, String> {
-    let mut stream = UnixStream::connect(format!("/tmp/bu-{daemon_name}.sock"))
-        .map_err(|err| format!("connect daemon socket: {err}"))?;
+    let paths = runtime_paths(Some(daemon_name));
+    if request.meta.as_deref() != Some(META_PING) {
+        let deny_env = std::env::var("BH_CDP_DENY").ok();
+        verify_daemon_deny_mode_for_paths(&paths, deny_env.as_deref(), || {
+            send_daemon_request_raw(
+                &paths,
+                &DaemonRequest {
+                    meta: Some(META_PING.to_string()),
+                    ..DaemonRequest::default()
+                },
+            )
+        })?;
+    }
+    send_daemon_request_raw(&paths, request)
+}
+
+fn verify_daemon_deny_mode_for_paths<F>(
+    paths: &RuntimePaths,
+    env_value: Option<&str>,
+    ping: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<DaemonResponse, String>,
+{
+    let required = required_cdp_deny_mode(paths, env_value)?;
+    let Some(mode) = required else {
+        return Ok(());
+    };
+    let response = ping()?;
+    let active = response
+        .result
+        .as_ref()
+        .and_then(|value| value.get("cdp_deny"))
+        .and_then(Value::as_str);
+    if active != Some(mode.as_str()) {
+        return Err(format!(
+            "daemon {:?} is running without BH_CDP_DENY={}; stop it (browser-harness restart-daemon) and retry so it restarts protected",
+            paths.name,
+            mode.as_str()
+        ));
+    }
+    Ok(())
+}
+
+fn send_daemon_request_raw(
+    paths: &RuntimePaths,
+    request: &DaemonRequest,
+) -> Result<DaemonResponse, String> {
+    let mut stream =
+        UnixStream::connect(&paths.sock).map_err(|err| format!("connect daemon socket: {err}"))?;
     stream
         .set_read_timeout(Some(daemon_read_timeout(request)))
         .map_err(|err| format!("set read timeout: {err}"))?;
@@ -4390,5 +4439,81 @@ mod tests {
         let mut stdout = Vec::new();
         watch_events_with_drain(request, &mut stdout, drain)?;
         String::from_utf8(stdout).map_err(|err| format!("utf-8: {err}"))
+    }
+
+    #[test]
+    fn verify_daemon_deny_mode_blocks_unprotected_daemon_and_typos() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "browser-harness-bhrun-deny-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = bh_discovery::RuntimePaths {
+            name: "runner".to_string(),
+            sock: dir.join("bu-runner.sock"),
+            pid: dir.join("bu-runner.pid"),
+            cdp: dir.join("bu-runner.cdp"),
+            log: dir.join("bu-runner.log"),
+            deny: dir.join("bu-runner.deny"),
+        };
+
+        assert!(super::verify_daemon_deny_mode_for_paths(&paths, None, || {
+            panic!("ping should be skipped when deny mode is not required")
+        })
+        .is_ok());
+
+        assert!(
+            super::verify_daemon_deny_mode_for_paths(&paths, Some("tokens"), || {
+                Ok(DaemonResponse {
+                    result: Some(json!({"ok": true, "cdp_deny": "tokens"})),
+                    ..DaemonResponse::default()
+                })
+            })
+            .is_ok()
+        );
+
+        let unprotected = super::verify_daemon_deny_mode_for_paths(&paths, Some("tokens"), || {
+            Ok(DaemonResponse {
+                result: Some(json!({"ok": true, "cdp_deny": Value::Null})),
+                ..DaemonResponse::default()
+            })
+        })
+        .unwrap_err();
+        assert!(
+            unprotected.contains("running without BH_CDP_DENY=tokens"),
+            "{unprotected}"
+        );
+
+        bh_discovery::persist_cdp_deny_mode(&paths, Some(bh_discovery::CdpDenyMode::Tokens))
+            .unwrap();
+        let sticky_err = super::verify_daemon_deny_mode_for_paths(&paths, None, || {
+            Ok(DaemonResponse {
+                result: Some(json!({"ok": true})),
+                ..DaemonResponse::default()
+            })
+        })
+        .unwrap_err();
+        assert!(
+            sticky_err.contains("running without BH_CDP_DENY=tokens"),
+            "{sticky_err}"
+        );
+        assert!(
+            super::verify_daemon_deny_mode_for_paths(&paths, Some("off"), || {
+                panic!("ping should be skipped when BH_CDP_DENY=off")
+            })
+            .is_ok()
+        );
+
+        let typo_err = super::verify_daemon_deny_mode_for_paths(&paths, Some("token"), || {
+            panic!("ping should be skipped on invalid BH_CDP_DENY")
+        })
+        .unwrap_err();
+        assert!(typo_err.contains("not supported"), "{typo_err}");
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -4,9 +4,9 @@
 
 - Upstream repository: `https://github.com/browser-use/browser-harness`
 - Baseline commit before requested date: `2d23211d346c7a12bdb2ce03e49b2d955f4769b2`
-- Upstream target commit: `e9741b29f5fcabf24a7118f787ea5f7079a41834`
-- Commit range: `83bd7548823fd9fee65463014a79c35ff338ec3d..e9741b29f5fcabf24a7118f787ea5f7079a41834`
-- Count: 11 commits (10 non-merge, 1 merge)
+- Upstream target commit: `7080b112d508459236a4124d874637f980b44ba3`
+- Commit range: `e9741b29f5fcabf24a7118f787ea5f7079a41834..7080b112d508459236a4124d874637f980b44ba3`
+- Count: 37 commits (28 non-merge, 9 merge)
 - User intent: replicate all upstream updates since Apr 21, 2026 into this Rust fork while preserving the Rust architecture.
 
 ## Migrated Runtime Behavior
@@ -25,6 +25,7 @@
 - Added remote-specific CDP handshake messaging for cloud websocket failures.
 - Prior sync (`54f4921..76f1459`, 2026-11-28): audited upstream telemetry privacy and feedback opt-out changes (`cdp_kind` instead of raw CDP hostname; feedback gated on telemetry opt-out) as not applicable to the Rust runtime (no Rust telemetry client, `feedback` command, or MCP `browser_feedback` tool); updated `SKILL.md` feedback privacy prose and recorded the forward-looking `cdp_kind` rule.
 - Latest sync (`76f1459..83bd754`, 2026-12-01): migrated upstream Dependabot weekly grouping and major-version ignore intent into a Cargo workspace plus GitHub Actions configuration; Python dependency bumps remain outside the Rust package surface.
+- Sync (`e9741b2..7080b11`, 2026-12-09): ported token-preserving CDP URL derivation and safe error/log scrubbing (`bh-discovery::cdp_urls`, `bh-discovery`, `bh-remote`, `bh-daemon`, `bhctl`), opt-in fail-closed `BH_CDP_DENY=tokens` with per-daemon sticky persistence (`bh-discovery`, `bh-daemon::cdp_deny`, `bhd`, `bhctl`, `bhrun`), Browser Use Cloud own-window-per-tab target creation (`bh-daemon`), shell-native CDP URL CI guard (`scripts/check_cdp_urls.sh`, `.github/workflows/cdp-url-guard.yml`, `.github/workflows/ci.yml`), `domains/browser-use-cloud/cloud.md` security notes, `SKILL.md` deny-mode docs, `CHANGELOG.md`, and Rust workspace version `0.1.16`.
 
 ## Migrated Helper/API Surface
 
@@ -1839,3 +1840,85 @@ No pre-existing Dependabot configuration or contradictory CI documentation was p
 - `git diff --check`: exit `2` with only the pre-existing `AGENTS.md:344: new blank line at EOF.`; the real gate `git diff --check -- . ':(exclude)AGENTS.md'` passed (exit `0`); `git diff --cached --check` passed (exit `0`) with an empty staged set.
 - Sensitive scan: substituted `python3 ~/.hermes/skills/autonomous-ai-agents/autonomous-coding-agents/scripts/scan_sensitive_fallback.py` for `./scripts/scan_sensitive.sh`: `No obvious secrets or local path leaks found in 430 tracked/unignored files.` (exit `0`).
 - `AGENTS.md`: left unmodified, unstaged, and untouched by this run.
+
+## Daily Sync — 2026-12-09
+
+- Run date: `2026-12-09`.
+- Previous target: `e9741b29f5fcabf24a7118f787ea5f7079a41834`; new target: `7080b112d508459236a4124d874637f980b44ba3`.
+- Analysed range: `e9741b29f5fcabf24a7118f787ea5f7079a41834..7080b112d508459236a4124d874637f980b44ba3` (`37` total: `28` non-merge, `9` merge).
+- Upstream net diff: `17` files changed, `+1664` insertions / `-27` deletions.
+
+### Commits Analyzed
+
+| Commit | Summary | Area | Action |
+| --- | --- | --- | --- |
+| `8545fe0` | `Remote owner tabs open in their own window so background screenshots work` | daemon | Ported (refined by `9ba2ca3` / `b978c90` to cloud browsers only) |
+| `deeffbd` | `tests: live multi-agent bench for a shared daemon` | integration tests | Inapplicable — Python-only live benchmark (`tests/integration/multi_agent_bench.py`) |
+| `f7be1e2` | `Update banner only for the browser-harness command, never inside a host that pins it` | admin/update banner | N/A — Rust CLI has no PyPI update checker or update banner; hooks and embedded callers stay silent by design |
+| `d0381a7` | `daemon: opt-in CDP deny list for browser tokens (BH_CDP_DENY=tokens)` | daemon, discovery, CLI, docs | Ported into `bh-discovery`, `bh-daemon::cdp_deny`, `bhd`, `bhctl`, `bhrun`, and `SKILL.md` |
+| `44351c6` | `ci: run the live integration tests on google-chrome, not the snap chromium shim` | CI | Adapted `BH_TEST_CHROME: google-chrome` into `.github/workflows/ci.yml` |
+| `beb4e4f` | `daemon: BH_CDP_DENY=tokens review fixes (cubic)` | daemon, CLI | Ported fail-closed sticky marker, upload/download confinement, and target/scheme checks |
+| `89706dd` | `Merge #1070: update banner only for the browser-harness command` | release branch history | Superseded/carried by release merges; N/A for Rust CLI |
+| `fb530cf` | `Merge #1056: remote owner tabs open in their own window` | release branch history | Carried into cloud-only own-window behavior |
+| `9ba2ca3` | `Own window per tab only on Browser Use Cloud browsers` | daemon | Ported in `bh-daemon` (`create_target_params`) |
+| `bbb0d76` | `0.1.16: cloud screenshots (window per agent tab) + update banner only in the CLI; version and changelog` | release notes | Reflected in `CHANGELOG.md` and `rust/Cargo.toml` (`0.1.16`) |
+| `1bb697a` | `Merge remote-tracking branch 'origin/main' into release/0.1.16-slim` | merge | Release branch sync |
+| `720b726` | `Merge #1054 (opt-in CDP deny list, BH_CDP_DENY=tokens) into release/0.1.15` | release branch history | Carried into `BH_CDP_DENY=tokens` port |
+| `a6c2c20` | `0.1.16: add the opt-in CDP deny list (#1054; browser tokens needs it)` | release notes | Reflected in `CHANGELOG.md` |
+| `9fe4a0b` | `daemon: keep the CDP token out of the BU_CDP_URL unreachable error` | discovery/daemon | Ported in `bh-discovery` and `bh-remote` |
+| `929e832` | `daemon: keep the CDP URL out of the last error of BU_CDP_URL discovery` | discovery/daemon | Ported in `bh-discovery` (`ws_from_cdp_url_with_probe`) |
+| `278475e` | `daemon: show only the HTTP status or error type when BU_CDP_URL is unreachable` | discovery/daemon | Ported in `bh-discovery` and `bh-remote` |
+| `42b1e21` | `daemon: shorten the comment on the unreachable error` | discovery/daemon | Reflected in `bh-discovery` |
+| `e362320` | `Keep the CDP token query on derived CDP URLs and guard it in CI` | discovery, remote, CI | Ported via `bh-discovery::cdp_urls`, `bh-remote`, `scripts/check_cdp_urls.sh`, and `.github/workflows/cdp-url-guard.yml` |
+| `c5abc2e` | `docs: use the CDP URL without a change` | domain skill docs | Ported to `domains/browser-use-cloud/cloud.md` |
+| `2476cb8` | `docs: fix review findings on the CDP URL notes` | domain skill docs | Ported to `domains/browser-use-cloud/cloud.md` |
+| `1f791ad` | `Release 0.1.16: version bump and changelog` | version, changelog | Bumped `rust/Cargo.toml` workspace version to `0.1.16` and updated `CHANGELOG.md` |
+| `23e9571` | `cdp-url-guard: catch percent and str.format host reads, and fix review text` | CI guard | Ported into `scripts/check_cdp_urls.sh` |
+| `a806382` | `cdp-url-guard: catch += path joins and + or _host host reads` | CI guard | Ported into `scripts/check_cdp_urls.sh` |
+| `3f545e7` | `cdp-url-guard: catch camelCase host reads such as cdpHost` | CI guard | Ported into `scripts/check_cdp_urls.sh` |
+| `f50bf35` | `cdp-url-guard: catch upper-case host constants and HostName` | CI guard | Ported into `scripts/check_cdp_urls.sh` |
+| `ed5de7f` | `cdp-url-guard: catch named percent host formats` | CI guard | Ported into `scripts/check_cdp_urls.sh` |
+| `ad92d60` | `Merge #1056 into release 0.1.16 (slim)` | merge | Carries cloud own-window tab work |
+| `137f246` | `Merge #1070 into release 0.1.16 (slim)` | merge | Carries update banner gating (N/A for Rust CLI) |
+| `38dee6d` | `Merge #1054 into release 0.1.16 (slim)` | merge | Carries `BH_CDP_DENY=tokens` |
+| `b978c90` | `Own window per tab only on Browser Use Cloud browsers` | daemon | Ported in `bh-daemon` (`create_target_params`) |
+| `9700504` | `Merge #1084 into release 0.1.16 (slim)` | merge | Carries CDP URL token preservation and CI guard |
+| `801dcfc` | `Merge #1099 into release 0.1.16 (slim)` | merge | Carries telemetry secret scrub (already audited as N/A in `2026-12-07`) |
+| `006a9a9` | `0.1.16: changelog for the slim release (#1056, #1070, #1054, #1084, #1099)` | changelog | Reflected in `CHANGELOG.md` |
+| `81dfd9d` | `Record the earlier release/0.1.16-slim push as merged (its content is already here)` | merge | Release branch history merge |
+| `b656ec0` | `telemetry: keep the JWT scrub linear on large feedback text` | telemetry | Inapplicable — Rust runtime has no telemetry client or `scrub_secrets()` |
+| `a5c7324` | `Merge remote-tracking branch 'origin/main' into release/0.1.16-slim` | merge | Release branch sync |
+| `7080b11` | `Merge pull request #1102 from browser-use/release/0.1.16-slim` | merge | Final upstream `main` head |
+
+### Applicability and Mapping Decisions
+
+| Upstream path | Destination | Decision |
+| --- | --- | --- |
+| `src/browser_harness/cdp_urls.py` | `rust/crates/bh-discovery/src/cdp_urls.rs` | Ported: implemented `cdp_path()`, `cdp_replace_path()`, and `safe_connection_label()` preserving `?token=...` queries, stripping fragments, and scrubbing credentials, subdomains, paths, and queries for logs and error labels. |
+| `src/browser_harness/_ipc.py` | `rust/crates/bh-discovery/src/lib.rs` | Ported: added `RuntimePaths.deny` (`bu-<name>.deny`) per runtime directory, plus `CdpDenyMode`, `resolve_cdp_deny_mode()`, `persist_cdp_deny_mode()`, and `required_cdp_deny_mode()`. |
+| `src/browser_harness/daemon.py` | `rust/crates/bh-discovery/src/lib.rs`, `rust/crates/bh-remote/src/lib.rs`, `rust/crates/bh-daemon/src/cdp_deny.rs`, `rust/crates/bh-daemon/src/lib.rs`, `rust/bins/bhd/src/main.rs` | Ported: `BU_CDP_URL` discovery and `DevToolsActivePort` fallback preserve query tokens and report only HTTP status or error type on failure; `BH_CDP_DENY=tokens` enforces the fail-closed CDP allowlist, URL scheme checks, upload/download directory confinement, privileged-target blocking, `*ExtraInfo`/wire-header event scrubbing, `ping` mode reporting, and sticky `.deny` persistence; `create_target_params()` sets `newWindow: true` only when `browser_kind == "cloud"`. |
+| `src/browser_harness/admin.py` | `rust/bins/bhctl/src/main.rs`, `rust/crates/bh-remote/src/lib.rs` | Ported: `bhctl` validates `BH_CDP_DENY`, checks `cdp_deny` via `ping_daemon` before handing back or reusing a daemon, and scrubs tokens in `safe_endpoint_label()`; `bh-remote` derives `/json/version` via `cdp_path()` and scrubs unreachable errors. Update banner gating (`f7be1e2`) is N/A because the Rust CLI ships no PyPI update checker or update banner. |
+| `src/browser_harness/run.py` | `rust/bins/bhrun/src/main.rs` | Ported: `bhrun` resolves daemon socket paths through `runtime_paths()` and verifies live daemon `cdp_deny` via `META_PING` whenever `BH_CDP_DENY=tokens` or a sticky `.deny` marker is active (and fails closed on invalid `BH_CDP_DENY` values). |
+| `tools/cdp-url-guard/check.py` | `scripts/check_cdp_urls.sh` | Adapted (no Python runtime required): bash 3.2 + `rg --pcre2` guard implementing all four upstream rules plus Rust string-join patterns (`format!`, `push_str`), stripping Rust inline `#[cfg(test)]` sections and skipping `cdp_urls.rs`. |
+| `.github/workflows/cdp-url-guard.yml` | `.github/workflows/cdp-url-guard.yml` | Ported: runs `./scripts/check_cdp_urls.sh` with `ripgrep` on `pull_request` and `push` to `main`. |
+| `.github/workflows/tests.yml` | `.github/workflows/ci.yml` | Adapted: added `Check CDP URL Guard` step and set `BH_TEST_CHROME: google-chrome` on `Test Rust Workspace` (documenting Ubuntu snap `chromium` vs `google-chrome`); Python pytest workflow itself is N/A. |
+| `agent-workspace/domain-skills/browser-use-cloud/cloud.md` | `domains/browser-use-cloud/cloud.md` | Ported: updated the `liveUrl` full-control warning and added the `cdpUrl`/`liveUrl` secrets trap bullet with clean whitespace and `text` code fences. Legacy `agent-workspace/domain-skills/` mirror directory does not exist in this repository and was not created. |
+| `SKILL.md` | `SKILL.md` | Ported: documented `BH_CDP_DENY=tokens` behavior, sticky per-daemon lifecycle (`browser-harness restart-daemon` + `BH_CDP_DENY=off`), `BH_UPLOAD_DIR`/`BH_DOWNLOAD_DIR` confinement, and `drain-events` filtering under `## Architecture`. |
+| `CHANGELOG.md` | `CHANGELOG.md` | Ported: added a `## 0.1.16` entry covering CDP URLs, Cloud browsers own-window-per-tab, and `BH_CDP_DENY=tokens`. |
+| `pyproject.toml` | `rust/Cargo.toml`, `rust/Cargo.lock` | Adapted: `pyproject.toml` is N/A for Rust; bumped `[workspace.package] version` in `rust/Cargo.toml` from `0.1.13` to `0.1.16` and updated `rust/Cargo.lock`. |
+| `tests/unit/test_daemon.py`, `tests/unit/test_admin.py`, `tests/unit/test_cdp_url_guard.py` | Rust unit tests in `bh-discovery`, `bh-remote`, `bh-daemon`, `bhctl`, `bhrun`, plus `scripts/check_cdp_urls.sh` self-test | Ported: added 17 Rust unit tests covering `cdp_path`/`cdp_replace_path`/`safe_connection_label`, unreachable error scrubbing, `DevToolsActivePort` token retention, `BH_CDP_DENY=tokens` parsing/sticky persistence/allowlist/denylist/scheme/path confinement/event scrubbing, `bhctl`/`bhrun` fail-closed verification, and cloud-only `newWindow: true` gating. |
+| `tests/integration/multi_agent_bench.py`, `tests/integration/test_cdp_deny_live.py` | — | Skipped (Python-only live integration tests): depend on Python `pytest`/runner harness and live Chrome/Cloud sessions; core deny-list and window-gating invariants are covered by deterministic Rust unit tests. |
+| Telemetry (`b656ec0`) | — | Inapplicable: Rust runtime has no telemetry client or JWT feedback scrubber. |
+
+### Verification Evidence
+
+- Upstream analysis: `git rev-list --count e9741b2..7080b11` returned `37` (`28` non-merge, `9` merge); `git diff --stat e9741b2..7080b11` reported `17 files changed, 1664 insertions(+), 27 deletions(-)`.
+- `cargo fmt --manifest-path rust/Cargo.toml --all -- --check`: passed (exit `0`).
+- `cargo check --manifest-path rust/Cargo.toml --workspace`: passed (exit `0`) with zero warnings.
+- `env -u CFLAGS -u CC cargo test --manifest-path rust/Cargo.toml --workspace`: passed (exit `0`), `234 passed`, `0 failed`, `0 ignored` across `20` test/doc-test suites.
+- `env -u CFLAGS -u CC cargo run --quiet --manifest-path rust/Cargo.toml --bin bhrun -- summary`: passed (exit `0`) with `execution_model=PersistentRunner`, `operations=42`, and `wasm_guests=preview`.
+- `env -u CFLAGS -u CC cargo run --quiet --manifest-path rust/Cargo.toml --bin browser-harness -- --help > /tmp/bh-help.txt 2>&1`: passed (exit `0`), writing the 9-line usage output to `/tmp/bh-help.txt`.
+- `./scripts/check_cdp_urls.sh`: passed (exit `0`) on the repository; synthetic self-test flagged all 10 forbidden patterns (CDP domain, `:6969`, `/json/version` joins, host-read URL interpolations) and allowed clean code and Rust `#[cfg(test)]` fixtures.
+- Workflow YAML validation: `ruby -ryaml` parsed `.github/workflows/cdp-url-guard.yml` and `.github/workflows/ci.yml` cleanly (exit `0`).
+- `git diff --check`: passed (exit `0`).
+- Sensitive scan: `python3 ~/.hermes/skills/autonomous-ai-agents/autonomous-coding-agents/scripts/scan_sensitive_fallback.py` passed (exit `0`), reporting `No obvious secrets or local path leaks found in 434 tracked/unignored files.`

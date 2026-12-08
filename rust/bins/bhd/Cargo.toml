@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 bh-daemon = { path = "../../crates/bh-daemon" }
+bh-discovery = { path = "../../crates/bh-discovery" }
 tokio.workspace = true
