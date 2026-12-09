@@ -2,6 +2,8 @@
 
 ![Browser Harness hero](docs/hero.jpeg)
 
+**A Rust reimplementation of Browser Harness from [Browser Use](https://browser-use.com), stealth browser infrastructure for AI agents.** 90.5% through bot walls on [Stealth Bench V2](https://browser-use.com/benchmarks/browsers), #1 of 7 cloud browsers.
+
 Browser Harness lets Claude Code, Codex, or Cursor use your real Chrome browser:
 open pages, click, type, read, and download, logged in as you. Paste one prompt
 into your coding agent to set it up. This Rust fork talks to Chrome over the

@@ -4,9 +4,9 @@
 
 - Upstream repository: `https://github.com/browser-use/browser-harness`
 - Baseline commit before requested date: `2d23211d346c7a12bdb2ce03e49b2d955f4769b2`
-- Upstream target commit: `7080b112d508459236a4124d874637f980b44ba3`
-- Commit range: `e9741b29f5fcabf24a7118f787ea5f7079a41834..7080b112d508459236a4124d874637f980b44ba3`
-- Count: 37 commits (28 non-merge, 9 merge)
+- Upstream target commit: `7e378be413d4d16eefd72b7592453b8d5cafea17`
+- Commit range: `7080b112d508459236a4124d874637f980b44ba3..7e378be413d4d16eefd72b7592453b8d5cafea17`
+- Count: 4 commits (2 non-merge, 2 merge)
 - User intent: replicate all upstream updates since Apr 21, 2026 into this Rust fork while preserving the Rust architecture.
 
 ## Migrated Runtime Behavior
@@ -1922,3 +1922,38 @@ No pre-existing Dependabot configuration or contradictory CI documentation was p
 - Workflow YAML validation: `ruby -ryaml` parsed `.github/workflows/cdp-url-guard.yml` and `.github/workflows/ci.yml` cleanly (exit `0`).
 - `git diff --check`: passed (exit `0`).
 - Sensitive scan: `python3 ~/.hermes/skills/autonomous-ai-agents/autonomous-coding-agents/scripts/scan_sensitive_fallback.py` passed (exit `0`), reporting `No obvious secrets or local path leaks found in 434 tracked/unignored files.`
+
+## Daily Sync — 2026-12-10
+
+- Run date: `2026-12-10`.
+- Previous target: `7080b112d508459236a4124d874637f980b44ba3`; new target: `7e378be413d4d16eefd72b7592453b8d5cafea17`.
+- Analysed range: `7080b112d508459236a4124d874637f980b44ba3..7e378be413d4d16eefd72b7592453b8d5cafea17` (`4` total: `2` non-merge, `2` merge).
+- Upstream net diff: `4` files changed, `+11` insertions / `-6` deletions (`README.md`, `SKILL.md`, `install.md`, `skills/browser-harness/references/install.md`).
+
+### Commits Analyzed
+
+| Commit | Summary | Area | Action |
+| --- | --- | --- | --- |
+| `6d799aa` | `README: top line names Browser Use as stealth browser infrastructure for AI agents` | `README.md` | Adapted: added the Rust-fork-truthful Browser Use stealth browser infrastructure and Stealth Bench V2 positioning line right after the hero image in `README.md`. |
+| `b37b033` | `Merge pull request #1108 from browser-use/positioning-stealth-infra` | merge | Tracked via `6d799aa`. |
+| `26222b7` | `Ask agent feedback what else they tried or compared us to` | `SKILL.md`, `install.md`, `skills/browser-harness/references/install.md` | Adapted: added the comparison prompt wording and `Compared: ...` field in `SKILL.md` (both HTTP `curl` and `uvx browser-use feedback` examples) plus both `install.md` files, keeping the Rust manual-only feedback prose and `$BROWSER_USE_API_KEY` placeholder intact. |
+| `7e378be` | `Merge pull request #1110 from browser-use/feedback-compared-with` | merge | Tracked via `26222b7`. |
+
+### Migration Decisions
+
+| Upstream File | Rust Target | Decision |
+| --- | --- | --- |
+| `README.md` | `README.md` | Adapted: inserted the Browser Use stealth browser infrastructure positioning line with exact Stealth Bench V2 links and metrics (`90.5%`, `#1 of 7 cloud browsers`) framed truthfully for this Rust reimplementation. |
+| `SKILL.md` | `SKILL.md` | Adapted: updated the `## Feedback` description sentence to ask what else was tried or compared, added `\nCompared: ...` to the `curl` JSON payload, and added `Compared: ...` to the `uvx browser-use feedback` example while keeping the Rust-specific manual-only feedback paragraph and `$BROWSER_USE_API_KEY` placeholder verbatim. |
+| `install.md` | `install.md` | Ported: updated the `## Feedback` paragraph to include the comparison prompt while keeping `## Recording Consent` unchanged. |
+| `skills/browser-harness/references/install.md` | `skills/browser-harness/references/install.md` | Ported: updated the `## Feedback` paragraph to include the comparison prompt while keeping `## Keeping current` unchanged. |
+
+### Verification Evidence
+
+- Upstream analysis: `git rev-list --count 7080b112d508459236a4124d874637f980b44ba3..upstream/main` returned `4` (`2` non-merge, `2` merge); `git diff --stat 7080b112d508459236a4124d874637f980b44ba3..upstream/main` reported `4 files changed, 11 insertions(+), 6 deletions(-)`.
+- `cargo fmt --manifest-path rust/Cargo.toml --all -- --check`: passed (exit `0`).
+- `cargo check --manifest-path rust/Cargo.toml --workspace`: passed (exit `0`), `21 crates compiled`, zero warnings.
+- `env -u CFLAGS -u CC cargo test --manifest-path rust/Cargo.toml --workspace`: passed (exit `0`), `234 passed`, `0 failed`, `0 ignored` across `20` test/doc-test suites.
+- `env -u CFLAGS -u CC cargo run --quiet --manifest-path rust/Cargo.toml --bin browser-harness -- --help > /tmp/browser-harness-help.txt 2>&1`: passed (exit `0`), `/tmp/browser-harness-help.txt` is non-empty (`9` lines, `1111` bytes).
+- `git diff --check`: passed (exit `0`).
+- Sensitive scan: `./scripts/scan_sensitive.sh` exited `127` on macOS Bash 3.2 (`./scripts/scan_sensitive.sh: line 12: mapfile: command not found`); substituted `python3 ~/.hermes/skills/autonomous-ai-agents/autonomous-coding-agents/scripts/scan_sensitive_fallback.py`, which passed (exit `0`) reporting `No obvious secrets or local path leaks found in 434 tracked/unignored files.`
